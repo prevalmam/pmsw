@@ -1,0 +1,20 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp" android:height="160dp"
+    android:viewportWidth="320" android:viewportHeight="160">
+    <!-- Desk front/top surface. The inverted upper frame edge rests on it. -->
+    <path android:pathData="M12,121 L308,121 M12,134 L308,134"
+        android:strokeColor="#737373" android:strokeWidth="1.6" android:strokeLineCap="round" android:fillColor="#00000000"/>
+    <!-- Temples angled behind the glasses, visible in three-quarter projection. -->
+    <path android:pathData="M65,113 L38,70 Q35,60 43,55 L56,50 M208,113 L236,70 Q241,60 230,55 L218,50"
+        android:strokeColor="#737373" android:strokeWidth="3.2" android:strokeLineCap="round" android:strokeLineJoin="round" android:fillColor="#00000000"/>
+    <!-- Left and right upside-down lenses. Flat brow bar faces the desk. -->
+    <path android:pathData="M65,118 L126,118 Q135,117 135,107 L131,84 Q126,69 111,69 L83,69 Q69,71 65,87 L61,107 Q59,117 65,118 Z M146,118 L207,118 Q216,117 216,107 L212,87 Q208,71 194,69 L166,69 Q151,69 146,84 L142,107 Q140,117 146,118 Z"
+        android:strokeColor="#1A202C" android:strokeWidth="3" android:strokeLineCap="round" android:strokeLineJoin="round" android:fillColor="#FFFFFF"/>
+    <path android:pathData="M135,108 Q140,98 145,108 M62,118 L215,118"
+        android:strokeColor="#1A202C" android:strokeWidth="3" android:strokeLineCap="round" android:fillColor="#00000000"/>
+    <!-- Loose cable, not tensioned. -->
+    <path android:pathData="M230,55 Q266,46 281,69 Q298,94 273,105 Q255,113 263,121 Q278,131 306,115"
+        android:strokeColor="#1A202C" android:strokeWidth="2.3" android:strokeLineCap="round" android:fillColor="#00000000"/>
+    <path android:pathData="M228,52 L236,49 L239,56 L232,60 Z"
+        android:strokeColor="#1A202C" android:strokeWidth="1.6" android:fillColor="#FFFFFF"/>
+</vector>

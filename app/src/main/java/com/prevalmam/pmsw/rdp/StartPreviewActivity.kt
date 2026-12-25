@@ -1,0 +1,1243 @@
+package com.prevalmam.pmsw.rdp
+
+import android.app.Activity
+import android.app.PendingIntent
+import android.hardware.usb.UsbManager
+import android.hardware.display.DisplayManager
+import android.os.Handler
+import android.os.Looper
+import android.content.Intent
+import android.content.ActivityNotFoundException
+import android.content.res.ColorStateList
+import android.content.res.Configuration
+import java.util.Locale
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.net.Uri
+import android.os.Bundle
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TableLayout
+import android.widget.TableRow
+import android.widget.TextView
+import android.widget.Toast
+
+/** Isolated UI prototype. The production RDP launcher and engine are unchanged. */
+class StartPreviewActivity : Activity() {
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density + 0.5f).toInt()
+
+    private var stage = 0
+    private var quickStart=false
+    private var tapLevel=PreviewTokens.sensitivityDefaultLevel
+    private fun settings()=getSharedPreferences("previewSettings",MODE_PRIVATE)
+    private fun glassesSerial():String {
+        val usb=getSystemService(UsbManager::class.java)
+        val device=usb.deviceList.values.firstOrNull{it.vendorId==0x35ca && it.productId==0x1301} ?: return ""
+        return try{if(usb.hasPermission(device)) device.serialNumber ?: "" else ""}catch(_:Exception){""}
+    }
+    private fun rememberCompletedSetup() {
+        val serial=glassesSerial()
+        settings().edit().putBoolean("wizard_completed",true)
+            .putString("wizard_device_serial",serial)
+            .putString("wizard_bias",calibrationBias.toString())
+            .putInt("wizard_tap_level_7",guide?.tapSensitivity ?: tapLevel).apply()
+    }
+    private fun restoreCompletedSetup():Boolean {
+        if(!settings().getBoolean("wizard_completed",false))return false
+        val serial=glassesSerial()
+        if(serial.isBlank() || serial!=settings().getString("wizard_device_serial",""))return false
+        val bias=settings().getString("wizard_bias",null)?.toDoubleOrNull() ?: return false
+        if(!bias.isFinite() || kotlin.math.abs(bias)>.2)return false
+        calibrationBias=bias
+                val prefs=settings()
+        tapLevel=if(prefs.contains("wizard_tap_level_7"))
+            prefs.getInt("wizard_tap_level_7",PreviewTokens.sensitivityDefaultLevel).coerceIn(1,PreviewTokens.sensitivityLevelCount)
+        else (prefs.getInt("wizard_tap_level",3).coerceIn(1,5)+1)
+        return true
+    }
+    private val calibrationRunner = CalibrationRunner()
+    private var guide: GuidedPoseCheck? = null
+    private var guidePaused = false
+    private var loginPresentation: android.app.Presentation? = null
+    private var loginPoseLayout: LoginPoseLayout? = null
+    private var loginMouseCaptured=false
+    private var remoteRunning=false
+    private var cancelPendingLogin:(()->Unit)?=null
+    private var remoteReady=false
+    private var remoteKeys=false
+
+    private var savedPhoneBrightness:Float?=null
+    /** Affects only the primary Activity window, not the external Presentation or system setting. */
+    private fun dimPhoneForRdp(enabled:Boolean) {
+        val attrs=window.attributes
+        if(enabled) {
+            if(savedPhoneBrightness==null)savedPhoneBrightness=attrs.screenBrightness
+            attrs.screenBrightness=PreviewTokens.workPhoneBrightness
+        } else {
+            val previous=savedPhoneBrightness ?: return
+            attrs.screenBrightness=previous
+            savedPhoneBrightness=null
+        }
+        window.attributes=attrs
+    }
+
+    private fun keyboardCapture(enabled:Boolean) {
+        if(android.os.Build.VERSION.SDK_INT<36 ||
+            checkSelfPermission("android.permission.CAPTURE_KEYBOARD")!=android.content.pm.PackageManager.PERMISSION_GRANTED) return
+        try {
+            val attrs=window.attributes
+            WindowManager.LayoutParams::class.java.getMethod("setKeyboardCaptureEnabled",java.lang.Boolean.TYPE).invoke(attrs,enabled)
+            window.attributes=attrs
+        } catch(_:Exception) { }
+    }
+    private fun setRemoteKeys(enabled:Boolean) {
+        if(remoteKeys && !enabled) DirectRdp.releaseKeys()
+        remoteKeys=enabled
+        keyboardCapture(enabled && hasWindowFocus())
+    }
+    private fun stopRemote() {
+        dimPhoneForRdp(false)
+        if(!remoteRunning) return
+        setRemoteKeys(false)
+        DirectRdp.releaseMouse()
+        DirectRdp.abort()
+    }
+    override fun onWindowFocusChanged(hasFocus:Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        dimPhoneForRdp(hasFocus && remoteReady && remoteRunning)
+        if(remoteRunning && !hasFocus) {
+            DirectRdp.releaseKeys();DirectRdp.releaseMouse();keyboardCapture(false)
+        } else if(remoteReady && remoteKeys && hasFocus) keyboardCapture(true)
+    }
+    private var loginCaptureChanged: ((Boolean)->Unit)?=null
+    private var calibrationBias = 0.0
+    private var cancelCalibrationUi: (() -> Unit)? = null
+    private var language = "en"
+    private val handler = Handler(Looper.getMainLooper())
+    private var refreshHardware: (() -> Unit)? = null
+    private val tick = object : Runnable {
+        override fun run() {
+            refreshHardware?.invoke()
+            handler.postDelayed(this, 500)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        handler.removeCallbacks(tick)
+        handler.post(tick)
+        if (guidePaused && stage == 3) { guidePaused=false; showPage(3) }
+        if (stage == 4) guide?.resumeLogin()
+    }
+
+    override fun onPause() {
+        handler.removeCallbacks(tick)
+        stopRemote()
+        cancelPendingLogin?.invoke()
+        cancelCalibrationUi?.invoke()
+        if(stage==3){guidePaused=true;guide?.close()}
+        if(stage==4){guide?.loginPoseListener=null;guide?.close()}
+        if(loginMouseCaptured) window.decorView.releasePointerCapture()
+        loginMouseCaptured=false;loginPoseLayout=null
+        loginPresentation?.dismiss();loginPresentation=null
+        super.onPause()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putInt("previewStage", stage)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if(remoteReady && remoteKeys && hasWindowFocus() &&
+            event.device?.isVirtual==false && event.isFromSource(android.view.InputDevice.SOURCE_KEYBOARD)) {
+            if(event.keyCode==android.view.KeyEvent.KEYCODE_Z && event.isCtrlPressed && event.isAltPressed && event.isShiftPressed) {
+                if(event.action==android.view.KeyEvent.ACTION_DOWN && event.repeatCount==0) {
+                    setRemoteKeys(false);window.decorView.releasePointerCapture()
+                }
+                return true
+            }
+            val code=directKeyScanCode(event.scanCode)
+            if(code!=0 && (event.action==android.view.KeyEvent.ACTION_DOWN || event.action==android.view.KeyEvent.ACTION_UP)) {
+                DirectRdp.sendKey(code,event.action==android.view.KeyEvent.ACTION_DOWN,event.repeatCount>0)
+                return true
+            }
+        }
+        if (stage == 4 && event.keyCode == android.view.KeyEvent.KEYCODE_ESCAPE) return true
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onBackPressed() {
+        if(remoteRunning) {stopRemote();return}
+        if(stage==4) {finish();return}
+        if (stage > 0) showPage(stage - 1) else super.onBackPressed()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        setTheme(android.R.style.Theme_Material_Light_NoActionBar)
+        super.onCreate(savedInstanceState)
+        window.statusBarColor = PreviewTokens.white
+        window.navigationBarColor = PreviewTokens.white
+        window.decorView.systemUiVisibility =
+            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+
+        val defaultLanguage = if (resources.configuration.locales[0].language == "ja") "ja" else "en"
+        language = getSharedPreferences("previewSettings", MODE_PRIVATE)
+            .getString("language", defaultLanguage) ?: defaultLanguage
+        val restoredStage=savedInstanceState?.getInt("previewStage") ?: 0
+        quickStart=settings().getBoolean("wizard_completed",false)
+        // A completed wizard starts with a real hardware check; no stale USB
+        // permission or pose is assumed on a fresh process.
+        showPage(if(quickStart) 1 else if(restoredStage==4) 3 else restoredStage)
+    }
+
+    private fun showPage(page: Int) {
+        cancelPendingLogin?.invoke()
+        cancelCalibrationUi?.invoke()
+        if(loginMouseCaptured) window.decorView.releasePointerCapture()
+        loginMouseCaptured=false;loginPoseLayout=null;loginCaptureChanged=null
+        loginPresentation?.dismiss();loginPresentation=null
+        val previousGuide = guide
+        val transferred=page==4 && previousGuide?.handoffToLogin()==true
+        if(!transferred) {
+            previousGuide?.loginPoseListener=null
+            previousGuide?.close()
+        }
+        stage = page
+        refreshHardware = null
+        val config = resources.configuration
+        val locale = Locale.forLanguageTag(language)
+        val localized = createConfigurationContext(Configuration(config).apply { setLocale(locale) })
+        fun tr(id: Int) = localized.getString(id)
+        if(stage==4 && !transferred) {
+            guide=GuidedPoseCheck(this,localized,calibrationBias,
+                {calibrationRunner.isIdle() && previousGuide?.busy()!=true},{},tapLevel)
+            guide?.startLogin()
+        }
+        // Width bands change margins, never the user's accessibility font scale.
+        val horizontal = if (config.screenWidthDp >= 360) PreviewTokens.space32 else PreviewTokens.space16
+        val compact = config.screenHeightDp < 480
+        val sectionGap = if (compact) PreviewTokens.space16 else PreviewTokens.space32
+
+        val scroll = object:ScrollView(this) {
+            override fun dispatchCapturedPointerEvent(event:android.view.MotionEvent):Boolean {
+                if(stage==4 && loginMouseCaptured && loginPoseLayout?.capturedMouse(event)==true) return true
+                return super.dispatchCapturedPointerEvent(event)
+            }
+            override fun onPointerCaptureChange(hasCapture:Boolean) {
+                super.onPointerCaptureChange(hasCapture)
+                loginMouseCaptured=hasCapture
+                loginPoseLayout?.setMouseCapture(hasCapture)
+                loginCaptureChanged?.invoke(hasCapture)
+            }
+        }.apply {
+            isFillViewport = true
+            setBackgroundColor(PreviewTokens.white)
+        }
+        val outer = FrameLayout(this)
+        scroll.addView(outer, FrameLayout.LayoutParams(-1, -2))
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(horizontal), dp(sectionGap), dp(horizontal), dp(sectionGap))
+        }
+        val bodyWidth = if (config.screenWidthDp >= 600) dp(PreviewTokens.maxContent + horizontal * 2) else -1
+        outer.addView(body, FrameLayout.LayoutParams(bodyWidth, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+
+        fun label(value: String, size: Float, color: Int = PreviewTokens.ink, bold: Boolean = false): TextView =
+            TextView(this).apply {
+                text = value
+                textLocale = locale
+                textSize = size
+                setTextColor(color)
+                typeface = Typeface.create(PreviewTokens.bodyTypeface, if (bold) Typeface.BOLD else Typeface.NORMAL)
+                setLineSpacing(dp(PreviewTokens.space4).toFloat(), 1f)
+                gravity = Gravity.START
+            }
+        fun gap(value: Int) = body.addView(View(this), LinearLayout.LayoutParams(1, dp(value)))
+        fun add(view: View) = body.addView(view, LinearLayout.LayoutParams(-1, -2))
+        fun button(value: String, primary: Boolean, action: () -> Unit): Button =
+            Button(this).apply {
+                text = value
+                textLocale = locale
+                isAllCaps = false
+                textSize = PreviewTokens.medium
+                typeface = Typeface.create(PreviewTokens.bodyTypeface, if (primary) Typeface.BOLD else Typeface.NORMAL)
+                setTextColor(if (primary) PreviewTokens.white else PreviewTokens.ink)
+                minimumHeight = dp(PreviewTokens.controlHeight)
+                minHeight = dp(PreviewTokens.controlHeight)
+                setPadding(dp(PreviewTokens.space16), dp(PreviewTokens.space8), dp(PreviewTokens.space16), dp(PreviewTokens.space8))
+                background = RippleDrawable(
+                    ColorStateList.valueOf(PreviewTokens.gray),
+                    GradientDrawable().apply {
+                        setColor(if (primary) PreviewTokens.ink else PreviewTokens.white)
+                        cornerRadius = dp(PreviewTokens.radius).toFloat()
+                        setStroke(dp(1), PreviewTokens.ink)
+                    }, null)
+                setOnClickListener { action() }
+            }
+
+
+        if (stage == 0) {
+            val languageRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            fun languageButton(code: String, name: String) = button(name, language == code) {
+                language = code
+                getSharedPreferences("previewSettings", MODE_PRIVATE).edit().putString("language", code).apply()
+                showPage(0)
+            }.apply {
+                isSelected = language == code
+                textLocale = Locale.forLanguageTag(code)
+            }
+            languageRow.addView(languageButton("ja", "日本語"), LinearLayout.LayoutParams(0, -2, 1f))
+            languageRow.addView(View(this), LinearLayout.LayoutParams(dp(PreviewTokens.space8), 1))
+            languageRow.addView(languageButton("en", "English"), LinearLayout.LayoutParams(0, -2, 1f))
+            add(languageRow)
+            gap(sectionGap)
+        add(label(tr(R.string.preview_intro_title), PreviewTokens.large, bold = true))
+        gap(PreviewTokens.space16)
+        add(label(tr(R.string.preview_intro_body), PreviewTokens.medium))
+        gap(PreviewTokens.space16)
+        add(label(tr(R.string.preview_intro_note), PreviewTokens.medium, PreviewTokens.gray))
+        gap(sectionGap)
+        add(button(tr(R.string.preview_play), false) {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW,
+                    Uri.parse("https://play.google.com/store/apps/details?id=com.microsoft.rdc.androidx")))
+            } catch (_: ActivityNotFoundException) {
+                Toast.makeText(this, tr(R.string.preview_play_error), Toast.LENGTH_SHORT).show()
+            }
+        })
+        gap(PreviewTokens.space8)
+        add(button(tr(R.string.preview_begin), true) {
+            showPage(1)
+        })
+        } else if (stage == 1) {
+            add(label(tr(R.string.preview_glasses_title), PreviewTokens.large, bold = true))
+            gap(PreviewTokens.space16)
+            add(label(tr(R.string.preview_glasses_body), PreviewTokens.medium))
+            gap(sectionGap)
+            val usb = getSystemService(UsbManager::class.java)
+            val displays = getSystemService(DisplayManager::class.java)
+
+            fun statusRow(name: String): TextView {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(PreviewTokens.controlHeight)
+                    setPadding(0, dp(PreviewTokens.space8), 0, dp(PreviewTokens.space8))
+                }
+                row.addView(label(name, PreviewTokens.medium), LinearLayout.LayoutParams(0, -2, 1f))
+                val state = label(tr(R.string.preview_waiting), PreviewTokens.medium, PreviewTokens.gray, true).apply {
+                    gravity = Gravity.END
+                    setPadding(dp(PreviewTokens.space8), dp(PreviewTokens.space4), dp(PreviewTokens.space8), dp(PreviewTokens.space4))
+                }
+                val stateParams = LinearLayout.LayoutParams(-2, -2).apply {
+                    marginStart = dp(PreviewTokens.space8)
+                }
+                row.addView(state, stateParams)
+                add(row)
+                add(View(this).apply {
+                    setBackgroundColor(PreviewTokens.gray)
+                    layoutParams = LinearLayout.LayoutParams(-1, dp(1))
+                })
+                // The add helper uses wrap-content so provide an explicit one-dp height.
+                body.getChildAt(body.childCount - 1).layoutParams = LinearLayout.LayoutParams(-1, dp(1))
+                return state
+            }
+
+            val usbState = statusRow(tr(R.string.preview_usb))
+            val permissionState = statusRow(tr(R.string.preview_permission))
+            val displayState = statusRow(tr(R.string.preview_display))
+            gap(sectionGap)
+            val authorize = button(tr(R.string.preview_authorize), false) {
+                val device = usb.deviceList.values.firstOrNull { it.vendorId == 0x35ca && it.productId == 0x1301 }
+                if (device != null && !usb.hasPermission(device)) {
+                    usb.requestPermission(device, PendingIntent.getBroadcast(
+                        this, 0, Intent(packageName + ".USB_PERMISSION").setPackage(packageName),
+                        PendingIntent.FLAG_IMMUTABLE))
+                }
+            }
+            add(authorize)
+            gap(PreviewTokens.space8)
+            val next = button(tr(R.string.preview_next), true) {
+                if(quickStart && restoreCompletedSetup()) {quickStart=false;showPage(4)}
+                else {quickStart=false;showPage(2)}
+            }
+            add(next)
+            fun setStatus(view: TextView, ok: Boolean, waiting: Int) {
+                view.text = if (ok) tr(R.string.preview_confirmed) else tr(waiting)
+                val attention = !ok && waiting != R.string.preview_waiting
+                view.setTextColor(if (ok) PreviewTokens.ink else if (attention) PreviewTokens.white else PreviewTokens.gray)
+                view.background = if (attention) GradientDrawable().apply {
+                    setColor(PreviewTokens.orange)
+                    cornerRadius = dp(PreviewTokens.radius).toFloat()
+                } else null
+            }
+            fun setEnabled(view: Button, enabled: Boolean, primary: Boolean) {
+                if (view.isEnabled == enabled && view.tag != null) return
+                view.tag = true
+                view.isEnabled = enabled
+                view.setTextColor(if (!enabled) PreviewTokens.gray else if (primary) PreviewTokens.white else PreviewTokens.ink)
+                view.background = RippleDrawable(
+                    ColorStateList.valueOf(PreviewTokens.gray),
+                    GradientDrawable().apply {
+                        setColor(if (enabled && primary) PreviewTokens.ink else PreviewTokens.white)
+                        cornerRadius = dp(PreviewTokens.radius).toFloat()
+                        setStroke(dp(1), if (enabled) PreviewTokens.ink else PreviewTokens.gray)
+                    }, null)
+            }
+            refreshHardware = {
+                val d = usb.deviceList.values.firstOrNull { it.vendorId == 0x35ca && it.productId == 0x1301 }
+                val allowed = d != null && usb.hasPermission(d)
+                val external = displays.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)
+                    .any { it.isValid && it.name.contains("VITURE", true) }
+                setStatus(usbState, d != null, R.string.preview_not_detected)
+                setStatus(permissionState, allowed, if (d == null) R.string.preview_waiting else R.string.preview_not_allowed)
+                setStatus(displayState, external, R.string.preview_not_detected)
+                setEnabled(authorize, d != null && !allowed, false)
+                setEnabled(next, d != null && allowed && external, true)
+                if(quickStart && allowed && external && restoreCompletedSetup()) {
+                    quickStart=false
+                    handler.post { if(stage==1) showPage(4) }
+                }
+            }
+            refreshHardware?.invoke()
+        } else if(stage == 2) {
+            add(label(tr(R.string.preview_calibration_title), PreviewTokens.large, bold = true))
+            gap(PreviewTokens.space16)
+            add(label(tr(R.string.preview_calibration_body), PreviewTokens.medium))
+            gap(sectionGap)
+            val graphBlock = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = View.GONE
+            }
+            val graph = CalibrationPreviewGraph(this).apply {
+                contentDescription = tr(R.string.preview_graph_accessible)
+            }
+            val progress = label("", PreviewTokens.medium, bold = true)
+            val actions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            fun legendLine(text: String,color: Int,style: Int):View {
+                val row=LinearLayout(this).apply {
+                    orientation=LinearLayout.HORIZONTAL
+                    gravity=Gravity.CENTER_VERTICAL
+                }
+                row.addView(CalibrationLegendSwatch(this,color,style),LinearLayout.LayoutParams(dp(PreviewTokens.space32),dp(PreviewTokens.space16)))
+                val params=LinearLayout.LayoutParams(0,-2,1f).apply{marginStart=dp(PreviewTokens.space8)}
+                row.addView(label(text,PreviewTokens.small),params)
+                graphBlock.addView(row)
+                return row
+            }
+            legendLine(tr(R.string.preview_graph_raw),PreviewTokens.ink,0)
+            val fitLegend=legendLine(tr(R.string.preview_graph_fit),PreviewTokens.red,1)
+            val correctedLegend=legendLine(tr(R.string.preview_graph_corrected),PreviewTokens.orange,2)
+            fun showDerivedLegends(show:Boolean){
+                val visibility=if(show) View.VISIBLE else View.INVISIBLE
+                fitLegend.visibility=visibility
+                correctedLegend.visibility=visibility
+            }
+            showDerivedLegends(false)
+            graphBlock.addView(View(this),LinearLayout.LayoutParams(1,dp(PreviewTokens.space8)))
+            graphBlock.addView(graph, LinearLayout.LayoutParams(-1, dp(PreviewTokens.graphHeight)))
+            graphBlock.addView(label("Fig. 1. Yaw drift during calibration.", PreviewTokens.small).apply{
+                gravity=Gravity.CENTER
+                textLocale=Locale.ENGLISH
+            })
+            graphBlock.addView(View(this),LinearLayout.LayoutParams(1,dp(PreviewTokens.space16)))
+            graphBlock.addView(label(tr(R.string.preview_results_heading),PreviewTokens.medium,bold=true))
+            graphBlock.addView(View(this),LinearLayout.LayoutParams(1,dp(PreviewTokens.space8)))
+            graphBlock.addView(progress)
+            val metrics=TableLayout(this).apply{
+                visibility=View.GONE
+                setColumnShrinkable(0,true)
+            }
+            fun tableRow():TableRow = TableRow(this).apply{
+                gravity=Gravity.CENTER_VERTICAL
+                isBaselineAligned=true
+                minimumHeight=dp(PreviewTokens.metricHeight)
+                setPadding(0,dp(PreviewTokens.space4),0,dp(PreviewTokens.space4))
+            }
+            fun tableCell(value:String, alignment:Int, bold:Boolean=false):TextView =
+                label(value,PreviewTokens.medium,bold=bold).apply{
+                    includeFontPadding=false
+                    gravity=alignment or Gravity.CENTER_VERTICAL
+                }
+            val header=tableRow()
+            header.addView(tableCell(tr(R.string.preview_result_item),Gravity.START,true),
+                TableRow.LayoutParams(-2,-2))
+            header.addView(tableCell(tr(R.string.preview_result_value),Gravity.END,true),
+                TableRow.LayoutParams(-2,-2).apply{marginStart=dp(PreviewTokens.space16)})
+            header.addView(tableCell(tr(R.string.preview_result_unit),Gravity.CENTER,true),
+                TableRow.LayoutParams(-2,-2).apply{marginStart=dp(PreviewTokens.space16)})
+            metrics.addView(View(this).apply{setBackgroundColor(PreviewTokens.ink)},
+                TableLayout.LayoutParams(-1,dp(PreviewTokens.tableOuterRuleWidth)))
+            metrics.addView(header)
+            metrics.addView(View(this).apply{setBackgroundColor(PreviewTokens.gray)},
+                TableLayout.LayoutParams(-1,dp(PreviewTokens.tableRuleWidth)))
+            fun metric(name:String,unit:String):TextView {
+                val row=tableRow()
+                row.addView(tableCell(name,Gravity.START),TableRow.LayoutParams(-2,-2))
+                val value=tableCell("—",Gravity.START).apply{
+                    typeface=Typeface.create(PreviewTokens.monoTypeface,Typeface.NORMAL)
+                }
+                val columnWidth=kotlin.math.ceil(value.paint.measureText("0000000000").toDouble()).toInt()
+                row.addView(value,TableRow.LayoutParams(columnWidth,-2).apply{marginStart=dp(PreviewTokens.space16)})
+                row.addView(tableCell(unit,Gravity.CENTER),
+                    TableRow.LayoutParams(-2,-2).apply{marginStart=dp(PreviewTokens.space16)})
+                metrics.addView(row)
+                return value
+            }
+            val driftValue=metric(tr(R.string.preview_result_drift),"[deg/s]")
+            val rollValue=metric(tr(R.string.preview_result_roll),"[deg]")
+            val pitchValue=metric(tr(R.string.preview_result_pitch),"[deg]")
+            metrics.addView(View(this).apply{setBackgroundColor(PreviewTokens.ink)},
+                TableLayout.LayoutParams(-1,dp(PreviewTokens.tableOuterRuleWidth)))
+            // Size each column from its actual text and declared value width, not the screen.
+            val columns=IntArray(3)
+            val unconstrained=View.MeasureSpec.makeMeasureSpec(0,View.MeasureSpec.UNSPECIFIED)
+            for(i in 0 until metrics.childCount){
+                val row=metrics.getChildAt(i) as? TableRow ?: continue
+                for(c in 0 until row.childCount){
+                    val cell=row.getChildAt(c)
+                    val lp=cell.layoutParams as TableRow.LayoutParams
+                    cell.measure(unconstrained,unconstrained)
+                    val width=maxOf(lp.width,cell.measuredWidth)+lp.marginStart+lp.marginEnd
+                    columns[c]=maxOf(columns[c],width)
+                }
+            }
+            val available=dp(if(config.screenWidthDp>=600) PreviewTokens.maxContent
+                else (config.screenWidthDp-horizontal*2).coerceAtLeast(1))
+            val naturalWidth=columns.sum()
+            graphBlock.addView(metrics,LinearLayout.LayoutParams(minOf(naturalWidth,available),-2).apply{
+                gravity=Gravity.CENTER_HORIZONTAL
+            })
+            graphBlock.addView(View(this),LinearLayout.LayoutParams(1,dp(PreviewTokens.space16)))
+            graphBlock.addView(actions)
+
+            val usb = getSystemService(UsbManager::class.java)
+            var selected: android.hardware.usb.UsbDevice? = null
+            lateinit var startButton: Button
+            fun actionButton(text: String, primary: Boolean, callback: () -> Unit) {
+                if(actions.childCount > 0) actions.addView(View(this),LinearLayout.LayoutParams(1,dp(PreviewTokens.space8)))
+                actions.addView(button(text,primary,callback),LinearLayout.LayoutParams(-1,-2))
+            }
+            fun failureText(reason: CalibrationAnalysis.Failure): String =
+                tr(when(reason) {
+                    CalibrationAnalysis.Failure.NO_DATA -> R.string.preview_cal_no_data
+                    CalibrationAnalysis.Failure.DATA_QUALITY -> R.string.preview_cal_quality
+                    CalibrationAnalysis.Failure.MOVEMENT -> R.string.preview_cal_moved
+                    CalibrationAnalysis.Failure.EXCESS_DRIFT -> R.string.preview_cal_drift
+                    CalibrationAnalysis.Failure.NONLINEAR -> R.string.preview_cal_nonlinear
+                    CalibrationAnalysis.Failure.USB_UNAVAILABLE -> R.string.preview_cal_usb
+                    CalibrationAnalysis.Failure.SDK_FAILURE -> R.string.preview_cal_sdk
+                    CalibrationAnalysis.Failure.BUSY -> R.string.preview_cal_busy
+                    CalibrationAnalysis.Failure.CANCELLED -> R.string.preview_cal_cancelled
+                    else -> R.string.preview_cal_sdk
+                })
+            fun setRunning(running: Boolean) {
+                startButton.isEnabled = !running
+                startButton.setTextColor(if(running) PreviewTokens.gray else PreviewTokens.white)
+                startButton.background = RippleDrawable(ColorStateList.valueOf(PreviewTokens.gray),
+                    GradientDrawable().apply {
+                        setColor(if(running) PreviewTokens.white else PreviewTokens.ink)
+                        setStroke(dp(1),if(running) PreviewTokens.gray else PreviewTokens.ink)
+                        cornerRadius=dp(PreviewTokens.radius).toFloat()
+                    }, null)
+                if(running) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            fun continuePreview() {
+                showPage(3)
+            }
+            fun renderResult(outcome: CalibrationAnalysis.Result, samples: List<CalibrationAnalysis.Point>) {
+                cancelCalibrationUi = null
+                setRunning(false)
+                startButton.text = tr(R.string.preview_cal_retry)
+                graph.update(samples,outcome)
+                showDerivedLegends(outcome.ok())
+                actions.removeAllViews()
+                val windowSamples = samples.filter{it.seconds>=20.0}
+                if(windowSamples.isNotEmpty()) {
+                    val roll=windowSamples.maxOf{it.roll}-windowSamples.minOf{it.roll}
+                    val pitch=windowSamples.maxOf{it.pitch}-windowSamples.minOf{it.pitch}
+                    rollValue.text=String.format(Locale.ROOT,"%8.3f  ",roll)
+                    pitchValue.text=String.format(Locale.ROOT,"%8.3f  ",pitch)
+                }
+                metrics.visibility=View.VISIBLE
+                if(outcome.ok()){
+                    progress.setTextColor(PreviewTokens.ink)
+                    progress.text=tr(R.string.preview_results_pass)
+                    driftValue.text=String.format(Locale.ROOT,"%+10.5f",outcome.slope)
+                    val projection=kotlin.math.cos(Math.toRadians(calibrationRunner.absoluteRoll)) *
+                        kotlin.math.cos(Math.toRadians(calibrationRunner.absolutePitch))
+                    calibrationBias=if(projection.isFinite() && kotlin.math.abs(projection)>.5)
+                        (outcome.slope/projection).coerceIn(-.2,.2) else 0.0
+                    android.util.Log.i("PMSW","GUIDE provisional bias=$calibrationBias")
+                    // Save the measured coefficient only after passing all checks.
+                    // This is private preview state and is not consumed by the working RDP app.
+                    val identity=try{selected?.serialNumber ?: ""}catch(_:Exception){""}
+                    getSharedPreferences("previewCalibration",MODE_PRIVATE).edit()
+                        .putString("yaw_deg_per_second",outcome.slope.toString())
+                        .putString("device_serial",identity)
+                        .putLong("measured_at",System.currentTimeMillis())
+                        .apply()
+                    actionButton(tr(R.string.preview_next),true){continuePreview()}
+                }else{
+                    progress.setTextColor(PreviewTokens.orange)
+                    progress.text=localized.getString(R.string.preview_cal_fail,failureText(outcome.reason))
+                    actionButton(tr(R.string.preview_cal_issue),false){
+                        // The link opens a draft only. No serial, address, account or log is transmitted.
+                        val uri=Uri.parse("https://github.com/prevalmam/pmsw/issues/new")
+                            .buildUpon().appendQueryParameter("title","Calibration failed: ${outcome.reason}")
+                            .appendQueryParameter("body","PMSW ${BuildConfig.VERSION_NAME}\nGlasses: VITURE Pro 2\nFailure: ${outcome.reason}\nSamples: ${outcome.count}\n\nWhat happened?\n")
+                            .build()
+                        try{startActivity(Intent(Intent.ACTION_VIEW,uri))}
+                        catch(_:ActivityNotFoundException){Toast.makeText(this,tr(R.string.preview_cal_issue_error),Toast.LENGTH_SHORT).show()}
+                    }
+                    actionButton(tr(R.string.preview_cal_skip),true){calibrationBias=0.0;continuePreview()}
+                }
+            }
+            startButton = button(tr(R.string.preview_calibration_start), true) {
+                graphBlock.visibility = View.VISIBLE
+                actions.removeAllViews()
+                metrics.visibility=View.GONE
+                driftValue.text="—"; rollValue.text="—"; pitchValue.text="—"
+                progress.setTextColor(PreviewTokens.ink)
+                progress.text=localized.getString(R.string.preview_graph_settling,0)
+                showDerivedLegends(false)
+                graph.update(emptyList())
+                selected=usb.deviceList.values.firstOrNull{it.vendorId==0x35ca && it.productId==0x1301}
+                val d=selected
+                if(previousGuide?.busy()==true){
+                    renderResult(CalibrationAnalysis.Result.failed(CalibrationAnalysis.Failure.BUSY,0),emptyList())
+                } else if(d==null || !usb.hasPermission(d)){
+                    renderResult(CalibrationAnalysis.Result.failed(CalibrationAnalysis.Failure.USB_UNAVAILABLE,0),emptyList())
+                }else{
+                    setRunning(true)
+                    cancelCalibrationUi = {
+                        calibrationRunner.cancel()
+                        renderResult(CalibrationAnalysis.Result.failed(CalibrationAnalysis.Failure.CANCELLED,0),emptyList())
+                    }
+                    calibrationRunner.start(usb,d,{ seconds,samples ->
+                        graph.update(samples)
+                        progress.text=localized.getString(
+                            if(seconds<20) R.string.preview_graph_settling else R.string.preview_graph_measuring,
+                            seconds.toInt())
+                    }, { outcome,samples -> renderResult(outcome,samples) })
+                }
+                scroll.post{scroll.smoothScrollTo(0,graphBlock.top)}
+            }
+            add(startButton)
+            gap(PreviewTokens.space16)
+            add(graphBlock)
+        }
+        if(stage==4) {
+            add(label(tr(R.string.preview_rdp_title),PreviewTokens.large,bold=true))
+            gap(PreviewTokens.space16)
+            add(label(tr(R.string.preview_rdp_body),PreviewTokens.medium))
+            gap(sectionGap)
+            val fields=ArrayList<android.widget.EditText>()
+            val mirrorRows=ArrayList<android.widget.EditText>()
+            var syncingFields=false
+            // Mouse capture and text input mode are independent. A genuine phone
+            // touch permits the native IME/autofill; a glasses click selects direct typing.
+            var phoneTouchEditing=false
+            val fieldNames=listOf(R.string.preview_rdp_host,R.string.preview_rdp_user,R.string.preview_rdp_password)
+            fun refreshFieldBorders() {
+                for(i in fields.indices) {
+                    val field=fields[i]
+                    val external=mirrorRows.getOrNull(i) ?: continue
+                    val focused=(field.hasFocus() && field.hasWindowFocus()) ||
+                        (external.hasFocus() && external.hasWindowFocus())
+                    external.background=GradientDrawable().apply {
+                        setColor(PreviewTokens.ink)
+                        setStroke(dp(1),if(focused) PreviewTokens.orange else PreviewTokens.gray)
+                        cornerRadius=dp(PreviewTokens.radius).toFloat()
+                    }
+                }
+            }
+            fun syncMirror() {
+                if(syncingFields) return
+                syncingFields=true
+                try {
+                    for(i in fields.indices) {
+                        val phoneField=fields[i]
+                        val external=mirrorRows.getOrNull(i) ?: continue
+                        val value=phoneField.text.toString()
+                        if(external.text.toString()!=value) {
+                            external.setText(value)
+                            external.setSelection(phoneField.selectionStart.coerceIn(0,value.length))
+                        } else if(phoneField.hasFocus() && phoneField.hasWindowFocus()) {
+                            val caret=phoneField.selectionStart.coerceIn(0,value.length)
+                            if(external.selectionStart!=caret) external.setSelection(caret)
+                        }
+                    }
+                    refreshFieldBorders()
+                } finally { syncingFields=false }
+            }
+            fun syncPhone(index:Int,external:android.widget.EditText) {
+                if(syncingFields) return
+                val phoneField=fields.getOrNull(index) ?: return
+                syncingFields=true
+                try {
+                    val value=external.text.toString()
+                    if(phoneField.text.toString()!=value) phoneField.setText(value)
+                    val caret=external.selectionStart.coerceIn(0,value.length)
+                    if(phoneField.selectionStart!=caret) phoneField.setSelection(caret)
+                    refreshFieldBorders()
+                } finally { syncingFields=false }
+            }
+            fun field(index:Int,hint:String,parent:LinearLayout=body):android.widget.EditText {
+                val fieldLabel=label(tr(fieldNames[index]),PreviewTokens.medium,bold=true)
+                parent.addView(fieldLabel,LinearLayout.LayoutParams(-1,-2))
+                parent.addView(View(this),LinearLayout.LayoutParams(1,dp(PreviewTokens.space8)))
+                val e=object:android.widget.EditText(this@StartPreviewActivity) {
+                    override fun onKeyPreIme(keyCode:Int,event:android.view.KeyEvent):Boolean {
+                        if(keyCode==android.view.KeyEvent.KEYCODE_ESCAPE) return true
+                        return super.onKeyPreIme(keyCode,event)
+                    }
+                    override fun onCheckIsTextEditor():Boolean = (!loginMouseCaptured || phoneTouchEditing) && super.onCheckIsTextEditor()
+                    override fun onCreateInputConnection(outAttrs:android.view.inputmethod.EditorInfo):android.view.inputmethod.InputConnection? =
+                        if(loginMouseCaptured && !phoneTouchEditing) null else super.onCreateInputConnection(outAttrs)
+                    override fun getAutofillType():Int = if(index==0) View.AUTOFILL_TYPE_NONE else super.getAutofillType()
+                    override fun autofill(value:android.view.autofill.AutofillValue) {
+                        if(index!=0) super.autofill(value)
+                    }
+                    override fun onSelectionChanged(selStart:Int,selEnd:Int) {
+                        super.onSelectionChanged(selStart,selEnd)
+                        syncMirror()
+                    }
+                }.apply {
+                    textLocale=locale
+                    textSize=PreviewTokens.medium
+                    setTextColor(PreviewTokens.ink)
+                    setHintTextColor(PreviewTokens.gray)
+                    typeface=Typeface.create(PreviewTokens.monoTypeface,Typeface.NORMAL)
+                    isSingleLine=true
+                    inputType=android.text.InputType.TYPE_CLASS_TEXT or when(index) {
+                        0 -> android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                        1 -> android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                        else -> android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    }
+                    imeOptions=android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or android.view.inputmethod.EditorInfo.IME_FLAG_FORCE_ASCII
+                    imeHintLocales=android.os.LocaleList(Locale.ENGLISH)
+                    if(index==2) transformationMethod=android.text.method.PasswordTransformationMethod.getInstance()
+                    isSaveEnabled=false
+                    importantForAutofill=if(index==0) View.IMPORTANT_FOR_AUTOFILL_NO else View.IMPORTANT_FOR_AUTOFILL_YES
+                    if(index==1) setAutofillHints(View.AUTOFILL_HINT_USERNAME)
+                    if(index==2) setAutofillHints(View.AUTOFILL_HINT_PASSWORD)
+                    this.hint=hint
+                    minimumHeight=dp(PreviewTokens.controlHeight)
+                    setPadding(dp(PreviewTokens.space16),dp(PreviewTokens.space8),dp(PreviewTokens.space16),dp(PreviewTokens.space8))
+                    background=GradientDrawable().apply {
+                        setColor(PreviewTokens.white);setStroke(dp(1),PreviewTokens.gray)
+                        cornerRadius=dp(PreviewTokens.radius).toFloat()
+                    }
+                    id=when(index){0->R.id.preview_rdp_host_field;1->R.id.preview_rdp_username_field;else->R.id.preview_rdp_password_field}
+                    addTextChangedListener(object:android.text.TextWatcher{
+                        override fun beforeTextChanged(t:CharSequence?,start:Int,count:Int,after:Int){}
+                        override fun onTextChanged(t:CharSequence?,start:Int,before:Int,count:Int){syncMirror()}
+                        override fun afterTextChanged(t:android.text.Editable?){}
+                    })
+                    setOnTouchListener{_,event->
+                        if(event.actionMasked==android.view.MotionEvent.ACTION_DOWN &&
+                            (event.isFromSource(android.view.InputDevice.SOURCE_TOUCHSCREEN) ||
+                                event.isFromSource(android.view.InputDevice.SOURCE_STYLUS))) {
+                            phoneTouchEditing=true
+                            fields.forEach{it.showSoftInputOnFocus=true}
+                            showSoftInputOnFocus=true
+                            if(hasFocus()) getSystemService(android.view.inputmethod.InputMethodManager::class.java).restartInput(this)
+                            android.util.Log.i("PMSW","LOGIN phone touch editing index=$index capture=$loginMouseCaptured")
+                        }
+                        false
+                    }
+                    onFocusChangeListener=View.OnFocusChangeListener{_,_->syncMirror()}
+                }
+                fieldLabel.labelFor=e.id
+                fields.add(e);parent.addView(e,LinearLayout.LayoutParams(-1,-2))
+                parent.addView(View(this),LinearLayout.LayoutParams(1,dp(PreviewTokens.space16)))
+                return e
+            }
+            val hostBox=LinearLayout(this).apply {
+                orientation=LinearLayout.VERTICAL
+                importantForAutofill=View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            }
+            add(hostBox)
+            field(0,"192.168.0.10",hostBox)
+            field(1,"DOMAIN\\user")
+            field(2,"")
+            val autofill=getSystemService(android.view.autofill.AutofillManager::class.java)
+            lateinit var beginConnection:()->Unit
+            add(button(tr(R.string.preview_rdp_connect),true){beginConnection()})
+            val formViews=(0 until body.childCount).map{body.getChildAt(it)}
+            fun addConnectionAction(view:View) {
+                body.addView(view,LinearLayout.LayoutParams(-1,-2).apply{
+                    topMargin=dp(PreviewTokens.space8)
+                })
+            }
+            addConnectionAction(button(tr(R.string.preview_guide_reset),false){
+                guide?.let { if(!it.recenterLogin()) it.resumeLogin() }
+            })
+            val mouseToggle=button(tr(R.string.preview_mouse_capture),false){
+                if(loginMouseCaptured) {
+                    if(remoteRunning) setRemoteKeys(false)
+                    scroll.releasePointerCapture()
+                } else {
+                    if(remoteReady) setRemoteKeys(true)
+                    body.requestFocus()
+                    scroll.requestPointerCapture()
+                }
+            }
+            mouseToggle.visibility=View.GONE
+            addConnectionAction(mouseToggle)
+            val resetWizard=button(tr(R.string.preview_setup_again),false){
+                if(!remoteRunning) {
+                    settings().edit().putBoolean("wizard_completed",false).apply()
+                    quickStart=false
+                    tapLevel=PreviewTokens.sensitivityDefaultLevel
+                    showPage(0)
+                }
+            }
+            addConnectionAction(resetWizard)
+            loginCaptureChanged={ active ->
+                mouseToggle.text=tr(if(active) R.string.preview_mouse_release else R.string.preview_mouse_capture)
+                phoneTouchEditing=false
+                for(field in fields) field.showSoftInputOnFocus=!active
+                val imm=getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                if(active) imm.hideSoftInputFromWindow(scroll.windowToken,0)
+                currentFocus?.let{imm.restartInput(it)}
+            }
+            val loginStatus=label("",PreviewTokens.small,PreviewTokens.gray).apply{visibility=View.GONE}
+            addConnectionAction(loginStatus)
+            val remoteStatus=label("",PreviewTokens.large,bold=true).apply{visibility=View.GONE}
+            body.addView(remoteStatus,0,LinearLayout.LayoutParams(-1,-2).apply{
+                bottomMargin=dp(PreviewTokens.space16)
+            })
+            val disconnect=button(tr(R.string.preview_rdp_disconnect),true){stopRemote()}.apply{visibility=View.GONE}
+            val sizeGroup=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;visibility=View.GONE}
+            val sizeMin=PreviewTokens.workSizeMinPercent
+            val sizeMax=PreviewTokens.workSizeMaxPercent
+            val sizeStep=PreviewTokens.workSizeStepPercent
+            var displayPercent=settings().getInt("work_display_percent",PreviewTokens.workSizeDefaultPercent).coerceIn(sizeMin,sizeMax)
+            displayPercent=sizeMin+((displayPercent-sizeMin)/sizeStep)*sizeStep
+            val sizeLabel=label(localized.getString(R.string.preview_work_size,displayPercent),PreviewTokens.medium,bold=true)
+            sizeGroup.addView(sizeLabel,LinearLayout.LayoutParams(-1,-2))
+            val sizeSlider=android.widget.SeekBar(this).apply {
+                max=(sizeMax-sizeMin)/sizeStep
+                progress=(displayPercent-sizeMin)/sizeStep
+                minimumHeight=dp(PreviewTokens.controlHeight)
+                progressTintList=ColorStateList.valueOf(PreviewTokens.ink)
+                progressBackgroundTintList=ColorStateList.valueOf(PreviewTokens.gray)
+                thumbTintList=ColorStateList.valueOf(PreviewTokens.ink)
+                contentDescription=tr(R.string.preview_work_size_label)
+                setOnSeekBarChangeListener(object:android.widget.SeekBar.OnSeekBarChangeListener{
+                    override fun onStartTrackingTouch(seekBar:android.widget.SeekBar?){}
+                    override fun onStopTrackingTouch(seekBar:android.widget.SeekBar?){}
+                    override fun onProgressChanged(seekBar:android.widget.SeekBar?,value:Int,fromUser:Boolean){
+                        displayPercent=sizeMin+value*sizeStep
+                        sizeLabel.text=localized.getString(R.string.preview_work_size,displayPercent)
+                        if(fromUser){
+                            settings().edit().putInt("work_display_percent",displayPercent).apply()
+                            loginPoseLayout?.setWorkDisplayPercent(displayPercent)
+                        }
+                    }
+                })
+            }
+            sizeGroup.addView(sizeSlider,LinearLayout.LayoutParams(-1,-2))
+            val sizeTicks=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
+            for((i,value) in listOf(sizeMin,100,sizeMax).withIndex()){
+                val tickLabel=label("$value%",PreviewTokens.small,PreviewTokens.gray).apply{
+                    gravity=when(i){0->Gravity.START;1->Gravity.CENTER;else->Gravity.END}
+                    typeface=Typeface.create(PreviewTokens.monoTypeface,Typeface.NORMAL)
+                }
+                sizeTicks.addView(tickLabel,LinearLayout.LayoutParams(0,-2,1f))
+            }
+            sizeGroup.addView(sizeTicks,LinearLayout.LayoutParams(-1,-2))
+            addConnectionAction(sizeGroup)
+            addConnectionAction(disconnect)
+            val pinFile=java.io.File(filesDir,"direct-host.txt")
+            val known=try{pinFile.readLines()}catch(_:Exception){emptyList()}
+            if(known.size==2 && rdpFingerprint(known[1])!=null) fields[0].setText(known[0])
+            fun startRdp(host:String,user:String,domain:String,pin:ByteArray) {
+                if(remoteRunning || cancelPendingLogin!=null) return
+                val plane=loginPoseLayout
+                if(plane==null || guide?.loginReady()!=true) {
+                    // A password provider can briefly pause the Activity. Wait for a fresh
+                    // pose and recreated presentation rather than rejecting a valid login.
+                    remoteStatus.text=tr(R.string.preview_rdp_wait_glasses);remoteStatus.visibility=View.VISIBLE
+                    fields.forEach{it.isEnabled=false}
+                    val deadline=System.nanoTime()+5_000_000_000L
+                    lateinit var check:Runnable
+                    fun finishWait() {
+                        handler.removeCallbacks(check)
+                        cancelPendingLogin=null
+                        fields.forEach{it.isEnabled=true}
+                    }
+                    check=Runnable {
+                        if(stage!=4 || isDestroyed) finishWait()
+                        else if(loginPoseLayout!=null && guide?.loginReady()==true) {
+                            finishWait()
+                            android.util.Log.i("PMSW","UI RDP pose ready after wait")
+                            startRdp(host,user,domain,pin)
+                        } else if(System.nanoTime()>=deadline) {
+                            finishWait()
+                            remoteStatus.text=tr(R.string.preview_guide_error_body)
+                            android.util.Log.w("PMSW","UI RDP pose wait timed out")
+                        } else handler.postDelayed(check,100)
+                    }
+                    cancelPendingLogin={finishWait();remoteStatus.text=""}
+                    guide?.resumeLogin()
+                    handler.post(check)
+                    return
+                }
+                if(!DirectRdp.available || !DirectRdp.initialize(filesDir.absolutePath)) {
+                    remoteStatus.text=tr(R.string.preview_rdp_init_error);remoteStatus.visibility=View.VISIBLE
+                    return
+                }
+                val encoded=Charsets.UTF_8.encode(java.nio.CharBuffer.wrap(fields[2].text))
+                val secret=ByteArray(encoded.remaining()).also{encoded.get(it)}
+                if(encoded.hasArray())encoded.array().fill(0)
+                if(secret.isEmpty() || secret.size>512) {
+                    secret.fill(0);fields[2].error=tr(R.string.preview_rdp_input_error);return
+                }
+                // Keep the masked native form available to Android Autofill until
+                // the authenticated RDP first frame proves the credentials worked.
+                // No credentials are written to the app configuration.
+                fields.forEach{it.isEnabled=false}
+                body.requestFocus()
+                remoteRunning=true;remoteReady=false
+                remoteStatus.text=tr(R.string.preview_rdp_connecting)
+                remoteStatus.visibility=View.VISIBLE
+                disconnect.visibility=View.VISIBLE
+                mouseToggle.visibility=View.VISIBLE
+                resetWizard.visibility=View.GONE
+                sizeGroup.visibility=View.VISIBLE
+                val session=DirectSession()
+                plane.startWork(session,tr(R.string.preview_rdp_connecting),displayPercent){
+                    if(remoteRunning && loginPoseLayout===plane) {
+                        remoteReady=true
+                        dimPhoneForRdp(hasWindowFocus())
+                        fields.forEach{it.isEnabled=true}
+                        if(autofill.isEnabled) {
+                            // The system/provider decides whether to show Save/Update.
+                            autofill.notifyValueChanged(fields[1])
+                            autofill.notifyValueChanged(fields[2])
+                            autofill.commit()
+                            android.util.Log.i("PMSW","UI RDP autofill commit requested")
+                        }
+                        fields[2].text.clear()
+                        formViews.forEach{it.visibility=View.GONE}
+                        remoteStatus.text=tr(R.string.preview_rdp_connected)
+                        setRemoteKeys(true)
+                        if(!scroll.hasPointerCapture())scroll.requestPointerCapture()
+                        // Only the explicitly checked host pin is stored, not credentials.
+                        try{pinFile.writeText(host+"\n"+pin.joinToString(""){ "%02x".format(it.toInt() and 255) }+"\n")}catch(_:Exception){}
+                        android.util.Log.i("PMSW","UI RDP first frame (content not logged)")
+                    }
+                }
+                DirectRdp.prepare()
+                Thread {
+                    val rc=try{DirectRdp.connect(host,user,domain,secret,pin)}catch(_:Exception){-11}
+                    finally{secret.fill(0)}
+                    handler.post {
+                        if(!remoteReady && autofill.isEnabled) autofill.cancel()
+                        fields.forEach{it.isEnabled=true}
+                        fields[2].text.clear()
+                        setRemoteKeys(false)
+                        remoteReady=false;remoteRunning=false
+                        dimPhoneForRdp(false)
+                        if(!isDestroyed) {
+                            plane.stopWork()
+                            formViews.forEach{it.visibility=View.VISIBLE}
+                            disconnect.visibility=View.GONE
+                            mouseToggle.visibility=View.GONE
+                            resetWizard.visibility=View.VISIBLE
+                            sizeGroup.visibility=View.GONE
+                            remoteStatus.text=tr(when(rc){
+                                -12->R.string.preview_rdp_cert_error
+                                -13->R.string.preview_rdp_connect_error
+                                -14->R.string.preview_rdp_session_error
+                                -11->R.string.preview_rdp_init_error
+                                else->R.string.preview_rdp_disconnected
+                            })
+                            android.util.Log.i("PMSW","UI RDP ended code=$rc")
+                        }
+                    }
+                }.apply{name="PMSW-RDP";start()}
+            }
+            beginConnection=connectAction@{
+                if(remoteRunning || cancelPendingLogin!=null)return@connectAction
+                val host=fields[0].text.toString().trim()
+                val account=fields[1].text.toString().trim()
+                if(!host.matches(Regex("[a-zA-Z0-9.-]{1,253}"))) {
+                    fields[0].error=tr(R.string.preview_rdp_host_error);return@connectAction
+                }
+                if(account.isEmpty() || fields[2].text.isEmpty()) {
+                    fields[2].error=tr(R.string.preview_rdp_input_error);return@connectAction
+                }
+                val separator=account.indexOf(92.toChar())
+                val domain=if(separator>=0)account.substring(0,separator) else ""
+                val user=if(separator>=0)account.substring(separator+1) else account
+                if(user.isBlank()) {fields[1].error=tr(R.string.preview_rdp_input_error);return@connectAction}
+                val saved=try{pinFile.readLines()}catch(_:Exception){emptyList()}
+                val digest=if(saved.size==2 && saved[0].equals(host,true))rdpFingerprint(saved[1])else null
+                if(digest!=null) startRdp(host,user,domain,digest)
+                else {
+                    if(loginMouseCaptured)scroll.releasePointerCapture()
+                    val pinInput=android.widget.EditText(this).apply {
+                        hint="SHA-256";isSingleLine=true;isSaveEnabled=false
+                        inputType=android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                        imeOptions=android.view.inputmethod.EditorInfo.IME_FLAG_FORCE_ASCII
+                        importantForAutofill=View.IMPORTANT_FOR_AUTOFILL_NO
+                    }
+                    val dialog=android.app.AlertDialog.Builder(this).setTitle(tr(R.string.preview_rdp_cert_title))
+                        .setMessage(tr(R.string.preview_rdp_cert_body)).setView(pinInput)
+                        .setNegativeButton(android.R.string.cancel,null)
+                        .setPositiveButton(tr(R.string.preview_rdp_connect),null).create()
+                    dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    dialog.setOnShowListener{
+                        dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                            val p=rdpFingerprint(pinInput.text.toString())
+                            if(p==null)pinInput.error="SHA-256"
+                            else{dialog.dismiss();startRdp(host,user,domain,p)}
+                        }
+                    }
+                    dialog.show()
+                }
+            }
+            body.isFocusableInTouchMode=true
+            body.requestFocus()
+            fun showLoginMirror() {
+            if(loginPresentation!=null)return
+            mirrorRows.clear()
+            val presentDisplay=getSystemService(DisplayManager::class.java)
+                .getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)
+                .firstOrNull{it.isValid && it.name.contains("VITURE",true)}
+            if(presentDisplay!=null) {
+                try {
+                    val p=object:android.app.Presentation(this,presentDisplay) {
+                        override fun dispatchKeyEvent(event:android.view.KeyEvent):Boolean {
+                            if(event.keyCode==android.view.KeyEvent.KEYCODE_ESCAPE) return true
+                            return super.dispatchKeyEvent(event)
+                        }
+                    }
+                    p.setCancelable(false)
+                    p.setCanceledOnTouchOutside(false)
+                    fun hudDp(value:Int)=(value*presentDisplay.mode.physicalHeight/PreviewTokens.loginHudBaseHeight*PreviewTokens.loginHudSpaceScale).toInt().coerceAtLeast(1)
+                    val container=LinearLayout(p.context).apply {
+                        orientation=LinearLayout.VERTICAL
+                        setBackgroundColor(android.graphics.Color.BLACK)
+                        gravity=Gravity.CENTER_HORIZONTAL or Gravity.CENTER_VERTICAL
+                        setPadding(hudDp(PreviewTokens.space32),hudDp(PreviewTokens.space32),hudDp(PreviewTokens.space32),hudDp(PreviewTokens.space32))
+                    }
+                    fun mirrorLabel(text:String,size:Float,bold:Boolean=false)=TextView(p.context).apply {
+                        this.text=text
+                        setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,presentDisplay.mode.physicalHeight*if(size==PreviewTokens.large) PreviewTokens.loginHudLarge else PreviewTokens.loginHudMedium)
+                        textLocale=locale
+                        setTextColor(PreviewTokens.white)
+                        typeface=Typeface.create(PreviewTokens.bodyTypeface,if(bold) Typeface.BOLD else Typeface.NORMAL)
+                    }
+                    container.addView(mirrorLabel(tr(R.string.preview_rdp_title),PreviewTokens.large,true))
+                    container.addView(View(p.context),LinearLayout.LayoutParams(1,hudDp(PreviewTokens.space8)))
+                    container.addView(mirrorLabel(tr(R.string.preview_rdp_hud),PreviewTokens.medium).apply{gravity=Gravity.CENTER})
+                    container.addView(View(p.context),LinearLayout.LayoutParams(1,hudDp(PreviewTokens.space32)))
+                    val inputWidth=(presentDisplay.mode.physicalWidth*PreviewTokens.loginHudWidth).toInt()
+                    val labels=fieldNames.map{mirrorLabel(tr(it),PreviewTokens.medium).apply{setSingleLine(true)}}
+                    val measuredLabelWidth=kotlin.math.ceil(labels.maxOf{it.paint.measureText(it.text.toString())}.toDouble()).toInt()+hudDp(PreviewTokens.space4)
+                    val labelWidth=minOf(measuredLabelWidth,(inputWidth*PreviewTokens.loginHudMaxLabelFraction).toInt())
+                    for(i in fieldNames.indices) {
+                        val row=LinearLayout(p.context).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
+                        row.addView(labels[i],LinearLayout.LayoutParams(labelWidth,-2).apply{marginEnd=hudDp(PreviewTokens.space16)})
+                        val value=object:android.widget.EditText(p.context) {
+                            // The glasses use a physical keyboard directly, not an IME.
+                            // Keep all Unicode text/paste support; only bypass composition.
+                            override fun onCheckIsTextEditor():Boolean=false
+                            override fun onCreateInputConnection(outAttrs:android.view.inputmethod.EditorInfo):android.view.inputmethod.InputConnection?=null
+                            override fun onKeyPreIme(keyCode:Int,event:android.view.KeyEvent):Boolean {
+                                if(keyCode==android.view.KeyEvent.KEYCODE_ESCAPE) return true
+                                return super.onKeyPreIme(keyCode,event)
+                            }
+                            override fun onSelectionChanged(selStart:Int,selEnd:Int) {
+                                super.onSelectionChanged(selStart,selEnd)
+                                if(mirrorRows.getOrNull(i)===this && hasFocus())syncPhone(i,this)
+                            }
+                            override fun getAutofillType():Int=View.AUTOFILL_TYPE_NONE
+                            override fun autofill(value:android.view.autofill.AutofillValue){}
+                        }.apply {
+                            id=View.generateViewId()
+                            textLocale=locale
+                            setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,presentDisplay.mode.physicalHeight*PreviewTokens.loginHudMedium)
+                            setTextColor(PreviewTokens.white)
+                            setSingleLine(true)
+                            inputType=android.text.InputType.TYPE_CLASS_TEXT or when(i) {
+                                0 -> android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                                1 -> android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                                else -> android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                            }
+                            imeOptions=android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or android.view.inputmethod.EditorInfo.IME_FLAG_FORCE_ASCII
+                            imeHintLocales=android.os.LocaleList(Locale.ENGLISH)
+                            if(i==2) transformationMethod=android.text.method.PasswordTransformationMethod.getInstance()
+                            typeface=Typeface.create(PreviewTokens.monoTypeface,Typeface.NORMAL)
+                            isSaveEnabled=false
+                            importantForAutofill=View.IMPORTANT_FOR_AUTOFILL_NO
+                            showSoftInputOnFocus=false
+                            setPadding(hudDp(PreviewTokens.space16),hudDp(PreviewTokens.space8),hudDp(PreviewTokens.space16),hudDp(PreviewTokens.space8))
+                            minHeight=hudDp(PreviewTokens.controlHeight)
+                            background=GradientDrawable().apply {
+                                setColor(PreviewTokens.ink);setStroke(dp(1),PreviewTokens.gray)
+                                cornerRadius=dp(PreviewTokens.radius).toFloat()
+                            }
+                            addTextChangedListener(object:android.text.TextWatcher {
+                                override fun beforeTextChanged(t:CharSequence?,start:Int,count:Int,after:Int){}
+                                override fun onTextChanged(t:CharSequence?,start:Int,before:Int,count:Int){
+                                    if(mirrorRows.getOrNull(i)===this@apply && !syncingFields) syncPhone(i,this@apply)
+                                }
+                                override fun afterTextChanged(t:android.text.Editable?){}
+                            })
+                            setOnTouchListener{_,event->
+                                if(loginMouseCaptured && event.actionMasked==android.view.MotionEvent.ACTION_UP) post {
+                                    if(mirrorRows.getOrNull(i)===this@apply && loginMouseCaptured) {
+                                        phoneTouchEditing=false
+                                        fields.forEach{it.showSoftInputOnFocus=false}
+                                        val imm=getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                                        imm.hideSoftInputFromWindow(scroll.windowToken,0)
+                                        syncPhone(i,this@apply)
+                                        fields[i].requestFocus()
+                                        imm.restartInput(fields[i])
+                                    }
+                                }
+                                false
+                            }
+                            setOnFocusChangeListener{_,focused->
+                                refreshFieldBorders()
+                                if(focused) android.util.Log.i("PMSW","RDP_UI external field focused index=$i")
+                            }
+                        }
+                        labels[i].labelFor=value.id
+                        mirrorRows.add(value)
+                        row.addView(value,LinearLayout.LayoutParams(0,-2,1f))
+                        container.addView(row,LinearLayout.LayoutParams(inputWidth,-2).apply{bottomMargin=if(i==fieldNames.lastIndex) 0 else hudDp(PreviewTokens.space16)})
+                    }
+                    val connect=Button(p.context).apply {
+                        text=tr(R.string.preview_rdp_connect);isAllCaps=false
+                        setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,presentDisplay.mode.physicalHeight*PreviewTokens.loginHudMedium)
+                        setTextColor(PreviewTokens.ink);setPadding(hudDp(PreviewTokens.space16),hudDp(PreviewTokens.space8),hudDp(PreviewTokens.space16),hudDp(PreviewTokens.space8))
+                        background=GradientDrawable().apply {setColor(PreviewTokens.white);cornerRadius=hudDp(PreviewTokens.radius).toFloat()}
+                        minimumHeight=hudDp(PreviewTokens.controlHeight)
+                        setOnClickListener { beginConnection() }
+                    }
+                    container.addView(connect,LinearLayout.LayoutParams(inputWidth,-2).apply{topMargin=hudDp(PreviewTokens.space32)})
+                    for(i in 0 until mirrorRows.lastIndex)mirrorRows[i].nextFocusForwardId=mirrorRows[i+1].id
+                    connect.id=View.generateViewId()
+                    mirrorRows.lastOrNull()?.nextFocusForwardId=connect.id
+                    container.isFocusableInTouchMode=true
+                    container.requestFocus()
+                    val poseLayout=LoginPoseLayout(p.context,localized){guide?.recenterLogin()}
+                    loginPoseLayout=poseLayout
+                    poseLayout.setMouseCapture(loginMouseCaptured)
+                    poseLayout.addView(container,FrameLayout.LayoutParams(-1,-1))
+                    p.setContentView(poseLayout)
+                    val poseGuide=guide
+                    poseGuide?.loginPoseListener={ r ->
+                        poseLayout.updatePose(r)
+                        val status=if(r==null) tr(R.string.preview_rdp_wait_glasses) else ""
+                        if(loginStatus.text!=status) loginStatus.text=status
+                        loginStatus.visibility=if(status.isEmpty())View.GONE else View.VISIBLE
+                        if(r==null && remoteRunning)stopRemote()
+                    }
+                    poseLayout.updatePose(poseGuide?.relative)
+                    p.window?.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+                    p.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    p.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
+                    p.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    p.setOnDismissListener { if(loginPresentation===p) {
+                        loginPresentation=null
+                        loginPoseLayout=null
+                        poseGuide?.loginPoseListener=null
+                    } }
+                    loginPresentation=p
+                    p.show()
+                    container.post{android.util.Log.i("PMSW","RDP_UI dimensions=${container.width}x${container.height} form=$inputWidth labels=$labelWidth widths=${labels.map{it.width}} lines=${labels.map{it.lineCount}}")}
+                    syncMirror()
+                    scroll.post {
+                        if(stage==4 && scroll.hasWindowFocus() && !scroll.hasPointerCapture()) {
+                            body.requestFocus()
+                            scroll.requestPointerCapture()
+                        }
+                    }
+                } catch(e:Exception) { guide?.loginPoseListener=null; loginPresentation=null; android.util.Log.w("PMSW","LOGIN presentation failed",e) }
+            }
+            }
+            refreshHardware={showLoginMirror()}
+            showLoginMirror()
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        if(stage==3) {
+            scroll.removeView(outer)
+            body.layoutParams=FrameLayout.LayoutParams(bodyWidth,-1,Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+            lateinit var check: GuidedPoseCheck
+            fun renderGuide() {
+                body.removeAllViews()
+                add(label(check.title(),PreviewTokens.large,bold=true))
+                gap(PreviewTokens.space16)
+                add(label(check.instruction(),PreviewTokens.medium))
+                gap(sectionGap)
+                fun flexibleButton(text:String,primary:Boolean,action:()->Unit):Button {
+                    val b=button(text,primary,action)
+                    body.addView(b,LinearLayout.LayoutParams(-1,0,1f))
+                    return b
+                }
+                when(check.phase) {
+                    GuidedPoseCheck.Phase.WAITING -> flexibleButton(tr(R.string.preview_guide_center),true){}.isEnabled=false
+                    GuidedPoseCheck.Phase.READY -> flexibleButton(tr(R.string.preview_guide_center),true){check.center()}
+                    GuidedPoseCheck.Phase.MOVE,GuidedPoseCheck.Phase.RETURN -> {
+                        add(label("${check.index+1} / 6",PreviewTokens.medium,bold=true))
+                        gap(PreviewTokens.space16)
+                        flexibleButton(tr(R.string.preview_guide_reset),false){check.center()}
+                    }
+                    GuidedPoseCheck.Phase.REVIEW -> {
+                        flexibleButton(tr(R.string.preview_guide_pass),true){check.confirmTracking()}
+                        gap(PreviewTokens.space8)
+                        add(button(tr(R.string.preview_guide_reset),false){check.center()})
+                    }
+                    GuidedPoseCheck.Phase.SENSITIVITY -> {
+                        add(label(localized.getString(R.string.preview_sensitivity_value,check.tapSensitivity),PreviewTokens.large,bold=true))
+                        gap(PreviewTokens.space16)
+                        flexibleButton(tr(R.string.preview_next),true){check.confirmSensitivity()}
+                    }
+                    GuidedPoseCheck.Phase.DRIFT -> {
+                        flexibleButton(tr(R.string.preview_guide_pass_next),true){check.confirmDrift()}
+                        gap(PreviewTokens.space8)
+                        add(button(tr(R.string.preview_guide_recal),false){showPage(2)})
+                    }
+                    GuidedPoseCheck.Phase.DONE -> {
+                        flexibleButton(tr(R.string.preview_next),true){rememberCompletedSetup();showPage(4)}
+                        handler.post {
+                            if(guide===check && stage==3 && check.phase==GuidedPoseCheck.Phase.DONE){
+                                rememberCompletedSetup();showPage(4)
+                            }
+                        }
+                    }
+                    GuidedPoseCheck.Phase.ERROR -> flexibleButton(tr(R.string.preview_cal_retry),true){showPage(3)}
+                }
+            }
+            check=GuidedPoseCheck(this,localized,calibrationBias,
+                {calibrationRunner.isIdle() && previousGuide?.busy()!=true},{renderGuide()},tapLevel)
+            guide=check
+            setContentView(outer)
+            renderGuide()
+            check.start()
+            return
+        }
+        setContentView(scroll)
+    }
+}

@@ -1,0 +1,5 @@
+<resources>
+    <item type="id" name="preview_rdp_host_field"/>
+    <item type="id" name="preview_rdp_username_field"/>
+    <item type="id" name="preview_rdp_password_field"/>
+</resources>

@@ -1,0 +1,16 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.CAPTURE_KEYBOARD" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <application android:label="${pmswLabel}" android:allowBackup="false" android:icon="@mipmap/pmsw_launcher" android:roundIcon="@mipmap/pmsw_launcher"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+        <service android:name="com.prevalmam.pmsw.rdp.ScreenShareService" android:exported="false" android:foregroundServiceType="mediaProjection" />
+        <activity android:name="${pmswLauncher}" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
