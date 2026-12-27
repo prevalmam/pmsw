@@ -136,4 +136,7 @@
     <string name="preview_sensitivity_first_tap">つるを指で軽くタップしよう！</string>
     <string name="preview_work_size">表示サイズ %1$d%%</string>
     <string name="preview_work_size_label">表示サイズ</string>
+    <string name="preview_glasses_detached">グラスが外れました。接続し直して、次へ進もう。</string>
+    <string name="preview_work_phone_idle">グラス使用中\nタップで操作を再開</string>
+    <string name="preview_work_phone_countdown">暗くなるまで %1$.1f 秒</string>
 </resources>

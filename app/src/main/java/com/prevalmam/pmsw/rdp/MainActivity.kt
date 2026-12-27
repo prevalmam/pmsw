@@ -22,6 +22,7 @@ class MainActivity : Activity() {
     private var grid: Grid? = null
     private var running = false
     private var live: PosePanel? = null
+    private var liveSession: LivePose.Session? = null
     private lateinit var preview: Button
     private lateinit var center: Button
     private lateinit var correction: Button
@@ -695,11 +696,13 @@ class MainActivity : Activity() {
             show("グラスの接続とUSB許可を確認してください")
             return
         }
-        try { LivePose.stopped=false } catch(e:LinkageError) {
+        val session = try { LivePose.acquire() } catch(e:LinkageError) {
             Log.e("PMSW","LIVE library",e)
             show("追跡モジュールを起動できませんでした")
             return
         }
+        if(session==null) { show("追跡モジュールが終了するまでお待ちください"); return }
+        liveSession=session
         val view=PosePanel(p.context).apply { this.lineTest=lineTest; this.screenTest=screenTest }
         if(screenTest)p.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
         live=view
@@ -733,7 +736,7 @@ class MainActivity : Activity() {
         correction.text="横ズレ補正：既定値"
         show(if(calibrate) "グラスを動かさずお待ちください" else "正面を向いて「正面を合わせる」")
         Thread {
-            val rc=try { LivePose.run(usb,d) } catch(e:Exception) {
+            val rc=try { session.run(usb,d) } catch(e:Exception) {
                 Log.e("PMSW","LIVE error",e); -1
             } catch(e:LinkageError) {
                 Log.e("PMSW","LIVE JNI error",e); -1
@@ -771,7 +774,7 @@ class MainActivity : Activity() {
             if(it.directSession!=null && directRunning)DirectRdp.abort()
             yawDirection.isEnabled=false
             rollDirection.isEnabled=false
-            LivePose.stopped=true
+            liveSession?.cancel()
             preview.isEnabled=false
             center.isEnabled=false
             correction.isEnabled=false

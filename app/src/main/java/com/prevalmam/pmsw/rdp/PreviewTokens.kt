@@ -31,7 +31,8 @@ internal object PreviewTokens {
     const val guideHoldNs=300_000_000L
     const val guideRecenterDelayNs=5_000_000_000L
     // Minimum usable phone-window brightness; do not request screen off.
-    const val workPhoneBrightness=.01f
+    const val workPhoneBrightness=0f // Android window minimum; not a global setting.
+    const val workPhoneTimeoutMs=5_000L
     const val workLocatorRadiusFraction=.022f
     const val workLocatorInsetFactor=1.65f
     const val workLocatorStrokeFactor=.055f

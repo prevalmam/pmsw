@@ -17,7 +17,7 @@ No ambitious vision of spatial computing. Just a way to get some work done.
 - Supports a Bluetooth keyboard and mouse, including Windows-key shortcuts on supported Android versions.
 - Provides guided initial calibration, a head-tracking check, and an adjustable tap-to-recenter gesture.
 - Lets you change the size of the virtual monitor without changing the remote desktop resolution.
-- Shows a small directional indicator when the monitor is fully outside the view, without interrupting the remote session. Dims the phone during RDP and restores brightness when leaving the session.
+- Shows a small directional indicator when the monitor is fully outside the view, without interrupting the remote session. Uses a black, minimum-brightness phone standby screen during RDP. Tap to restore controls; after five seconds without phone touch input, it dims again. Android back navigation remains available.
 - Supports English and Japanese.
 
 ## What it does not do (yet)
@@ -57,6 +57,8 @@ Windows must be configured to accept Remote Desktop connections, and your phone 
 5. Connect. Tap the temple of the glasses to recenter, or use the recenter button on the phone. Set the virtual monitor size on the phone.
 
 For password-manager autofill, use the phone screen. The app does not copy the system password-manager chooser to the glasses.
+
+On the tested Pixel 11 / Android 17, an unexpected unplug during use has caused Android's SurfaceFlinger to crash and the system UI to restart. PMSW handles USB/display removal, releases input and stops its session. Three consecutive unplug tests completed without a system restart (two during RDP and one at the login screen), but PMSW cannot guarantee prevention of an OS-level crash.
 
 ## Installation and build
 
