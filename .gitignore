@@ -22,3 +22,4 @@ diagnostics/*
 !diagnostics/static_projection.py
 !diagnostics/validate_yaw.py
 __pycache__/
+.kotlin/

@@ -40,6 +40,7 @@ internal class GuidedPoseCheck(
     )
     private val handler = Handler(Looper.getMainLooper())
     private var worker: Thread? = null
+    private var poseSession: LivePose.Session? = null
     private var presentation: Presentation? = null
     private var panel: GuidePanel? = null
     private var active = false
@@ -323,8 +324,13 @@ internal class GuidedPoseCheck(
         LivePose.setTapTraceEnabled(false)
         LivePose.setTapDetection(false)
         handler.removeCallbacks(tick)
-        if(worker?.isAlive==true) LivePose.stopped=true
-        presentation?.dismiss(); presentation=null; panel=null
+        poseSession?.cancel()
+        val old = presentation
+        presentation=null; panel=null
+        old?.setOnDismissListener(null)
+        try { old?.dismiss() } catch (e: IllegalArgumentException) {
+            Log.w("PMSW","GUIDE display already removed",e)
+        }
         loginPoseListener?.invoke(null)
         activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
@@ -345,7 +351,7 @@ internal class GuidedPoseCheck(
                 restartingLogin=false
             }
             if(worker==null) {
-                if(!canStart()) {
+                if(!canStart() || LivePose.busy()) {
                     if(now-openedAt>5_000_000_000L) { fail(); return }
                     handler.postDelayed(this,50); return
                 }
@@ -366,15 +372,16 @@ internal class GuidedPoseCheck(
                     presentation=p
                     p.show()
                     }
-                    LivePose.stopped=false
+                    val session=LivePose.acquire() ?: run { fail(); return }
+                    poseSession=session
                     openedAt=now
                     worker=Thread {
-                        val rc=try{LivePose.run(usb,device)}catch(_:Throwable){-99}
+                        val rc=try{session.run(usb,device)}catch(_:Throwable){-99}
                         Log.i("PMSW","GUIDE SDK stopped rc=$rc")
                         val finished=Thread.currentThread()
                         handler.post { if(active && !restartingLogin && worker===finished) fail() }
                     }.apply{ name="PMSW-guide"; start() }
-                }catch(_:Throwable){ fail(); return }
+                }catch(_:Throwable){ poseSession?.abandon(); fail(); return }
             }
             val stamp=if(active) LivePose.latestStamped(angles) else 0L
             if(stamp>0 && stamp!=lastStamp) {

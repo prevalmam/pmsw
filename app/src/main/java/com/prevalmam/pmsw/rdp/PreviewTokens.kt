@@ -2,6 +2,9 @@ package com.prevalmam.pmsw.rdp
 
 import android.graphics.Color
 
+// Common focal scale for projected guide and RDP geometry.
+internal const val MOTION_SCALE = 1.2
+
 /** Native UI tokens adapted from html-tool-design; graph dimensions are local exceptions. */
 internal object PreviewTokens {
     val white=Color.WHITE
@@ -31,7 +34,8 @@ internal object PreviewTokens {
     const val guideHoldNs=300_000_000L
     const val guideRecenterDelayNs=5_000_000_000L
     // Minimum usable phone-window brightness; do not request screen off.
-    const val workPhoneBrightness=.01f
+    const val workPhoneBrightness=0f // Android window minimum; not a global setting.
+    const val workPhoneTimeoutMs=5_000L
     const val workLocatorRadiusFraction=.022f
     const val workLocatorInsetFactor=1.65f
     const val workLocatorStrokeFactor=.055f

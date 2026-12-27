@@ -45,6 +45,22 @@ foreach($name in @('FreeRDP.txt','OpenSSL.txt','uriparser.txt','FreeRDP-source-r
  Copy-Item -LiteralPath $source -Destination (Join-Path $licenseDest $name) -Force
 }
 
+# libc++_shared is not required by the current prefix. If a future prefix uses
+# it, include notices from the exact runtime provider, not a guessed version.
+if(Test-Path -LiteralPath (Join-Path $dest 'libc++_shared.so') -PathType Leaf){
+ $ndkRuntime=Join-Path $Ndk 'toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so'
+ if((Test-Path -LiteralPath $ndkRuntime -PathType Leaf) -and
+    ((Get-FileHash -LiteralPath (Join-Path $dest 'libc++_shared.so')).Hash -eq (Get-FileHash -LiteralPath $ndkRuntime).Hash)){
+  Copy-Item -LiteralPath (Join-Path $Ndk 'NOTICE') -Destination (Join-Path $licenseDest 'Android-NDK-NOTICE.txt') -Force
+  Copy-Item -LiteralPath (Join-Path $Ndk 'NOTICE.toolchain') -Destination (Join-Path $licenseDest 'Android-NDK-toolchain-NOTICE.txt') -Force
+ }else{
+  $notice=Join-Path $licenseRoot 'libc++_shared-NOTICE.txt'
+  if(!(Test-Path -LiteralPath $notice -PathType Leaf)){throw 'The supplied libc++_shared runtime requires its matching license and notices (licenses/libc++_shared-NOTICE.txt)'}
+  Copy-Item -LiteralPath $notice -Destination (Join-Path $licenseDest 'libc++_shared-NOTICE.txt') -Force
+ }
+}
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'LICENSE') -Destination (Join-Path $licenseDest 'PMSW-LICENSE.txt') -Force
+
 # Reject a dependency prefix that regresses to 4 KiB ELF alignment.
 foreach($name in @('libpmsw_direct_rdp.so') + @($done.Keys)){
  $path=Join-Path $dest $name

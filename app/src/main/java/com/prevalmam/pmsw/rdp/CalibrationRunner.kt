@@ -9,6 +9,7 @@ import android.os.Looper
 internal class CalibrationRunner {
     private val handler = Handler(Looper.getMainLooper())
     private var worker: Thread? = null
+    private var poseSession: LivePose.Session? = null
     private var polling: Runnable? = null
     private var runId = 0
     private var active = false
@@ -22,7 +23,7 @@ internal class CalibrationRunner {
         active = false
         polling?.let { handler.removeCallbacks(it) }
         polling = null
-        if (worker?.isAlive == true) LivePose.stopped = true
+        poseSession?.cancel()
     }
     fun start(
         usb: UsbManager, device: UsbDevice,
@@ -51,14 +52,20 @@ internal class CalibrationRunner {
             active = false
             polling?.let { handler.removeCallbacks(it) }
             polling = null
-            LivePose.stopped = true
+            poseSession?.cancel()
             android.util.Log.i("PMSW", "UI CAL result=${outcome.reason} count=${outcome.count} slope=${outcome.slope}")
             result(outcome, analysis.snapshot())
         }
         try {
-            LivePose.stopped = false
+            val session = LivePose.acquire()
+            if (session == null) {
+                active = false
+                result(CalibrationAnalysis.Result.failed(CalibrationAnalysis.Failure.BUSY, 0), emptyList())
+                return
+            }
+            poseSession = session
             worker = Thread {
-                val rc = try { LivePose.run(usb, device) } catch (_: Throwable) { -99 }
+                val rc = try { session.run(usb, device) } catch (_: Throwable) { -99 }
                 handler.post {
                     if (id == runId && active) finish(
                         CalibrationAnalysis.Result.failed(CalibrationAnalysis.Failure.SDK_FAILURE, analysis.size()))
@@ -66,6 +73,8 @@ internal class CalibrationRunner {
                 android.util.Log.i("PMSW", "UI CAL SDK stopped rc=$rc")
             }.apply { name = "PMSW-calibration"; start() }
         } catch (_: Throwable) {
+            poseSession?.abandon()
+            poseSession = null
             active = false
             result(CalibrationAnalysis.Result.failed(CalibrationAnalysis.Failure.SDK_FAILURE, 0), emptyList())
             return

@@ -91,14 +91,14 @@
     <string name="preview_mouse_capture">Capture mouse for glasses</string>
     <string name="preview_mouse_release">Release mouse</string>
     <string name="preview_rdp_cert_body">Enter the SHA-256 fingerprint verified on your PC. Do not use a fingerprint obtained only from an untrusted connection.</string>
-    <string name="preview_rdp_cert_error">Certificate fingerprint did not match. Connection blocked.</string>
+    <string name="preview_rdp_cert_error">Certificate fingerprint did not match. Connection blocked. Verify the new fingerprint on your PC, then Connect again to enter it.</string>
     <string name="preview_rdp_cert_title">Verify the PC certificate</string>
     <string name="preview_rdp_connect_error">Connection failed. Check the address, network and credentials.</string>
     <string name="preview_rdp_connected">Connected</string>
     <string name="preview_rdp_connecting">Connecting to your PC…</string>
     <string name="preview_rdp_disconnect">Disconnect</string>
     <string name="preview_rdp_disconnected">Disconnected</string>
-    <string name="preview_rdp_host_error">Enter a valid hostname or IPv4 address.</string>
+    <string name="preview_rdp_host_error">Enter a hostname, IPv4 or IPv6 address. Use [IPv6]:port when specifying a port.</string>
     <string name="preview_rdp_init_error">Could not initialize RDP.</string>
     <string name="preview_rdp_input_error">Enter a valid username and password.</string>
     <string name="preview_rdp_session_error">The RDP session was interrupted.</string>
@@ -136,4 +136,9 @@
     <string name="preview_sensitivity_first_tap">Gently tap the temple with your finger!</string>
     <string name="preview_work_size">Display size %1$d%%</string>
     <string name="preview_work_size_label">Display size</string>
+    <string name="preview_glasses_detached">Glasses disconnected. Reconnect them, then continue.</string>
+    <string name="preview_work_phone_idle">Glasses in use\nTap to resume controls</string>
+    <string name="preview_work_phone_countdown">Dimming in %1$.1f s</string>
+    <string name="preview_licenses">Open-source licenses</string>
+    <string name="preview_no_licenses">No bundled license texts were found.</string>
 </resources>
