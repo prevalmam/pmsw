@@ -151,4 +151,9 @@
     <string name="preview_work_tap_low">鈍感</string>
     <string name="preview_work_tap_default">標準</string>
     <string name="preview_work_tap_high">敏感</string>
+    <string name="preview_rdp_cert_expired">PCの証明書の有効期限が切れています。接続を中止しました。PC側で証明書を更新しよう。</string>
+    <string name="preview_rdp_cert_not_yet_valid">PCの証明書はまだ有効ではありません。接続を中止しました。PCの証明書と端末の時刻を確認しよう。</string>
+    <string name="preview_rdp_cert_invalid">PCの証明書を正しく読み取れませんでした。接続を中止しました。</string>
+    <string name="preview_rdp_cert_previous_sha256">以前の拇印（SHA-256）</string>
+    <string name="preview_rdp_cert_new_sha256">新しい拇印（SHA-256）</string>
 </resources>

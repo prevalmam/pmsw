@@ -18,8 +18,8 @@ android {
         buildConfigField 'boolean', 'DIRECT_RDP', 'true'
         minSdk 30
         targetSdk 34
-        versionCode 27
-        versionName '0.1.22-alpha.6'
+        versionCode 28
+        versionName '0.1.22-alpha.7'
     }
 }
 

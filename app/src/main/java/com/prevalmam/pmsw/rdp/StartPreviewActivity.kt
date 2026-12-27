@@ -1069,13 +1069,16 @@ class StartPreviewActivity : Activity() {
                     override fun onStartTrackingTouch(seekBar:android.widget.SeekBar?){}
                     override fun onStopTrackingTouch(seekBar:android.widget.SeekBar?){}
                     override fun onProgressChanged(seekBar:android.widget.SeekBar?,value:Int,fromUser:Boolean){
-                        workTapLevel=(value+1).coerceIn(1, PreviewTokens.sensitivityLevelCount)
-                        tapLabel.text=localized.getString(R.string.preview_work_tap_sensitivity,workTapLevel)
-                        if(fromUser && remoteReady && !remoteStopping){
-                            tapLevel=workTapLevel
-                            guide?.setWorkTapSensitivity(workTapLevel)
-                            settings().edit().putInt("wizard_tap_level_7",workTapLevel).apply()
+                        val selected=workTapSelection(workTapLevel,value,PreviewTokens.sensitivityLevelCount,
+                            fromUser,remoteReady,remoteStopping,guide!=null)
+                        if(selected!=workTapLevel) {
+                            workTapLevel=selected
+                            tapLevel=selected
+                            guide?.setWorkTapSensitivity(selected)
+                            settings().edit().putInt("wizard_tap_level_7",selected).apply()
                         }
+                        tapLabel.text=localized.getString(R.string.preview_work_tap_sensitivity,workTapLevel)
+                        if(value!=workTapLevel-1) seekBar?.progress=workTapLevel-1
                     }
                 })
             }
@@ -1218,6 +1221,9 @@ class StartPreviewActivity : Activity() {
                             sizeGroup.visibility=View.GONE
                             remoteStatus.text=tr(when(rc){
                                 -12->R.string.preview_rdp_cert_error
+                                -16->R.string.preview_rdp_cert_expired
+                                -17->R.string.preview_rdp_cert_not_yet_valid
+                                -18->R.string.preview_rdp_cert_invalid
                                 -13->R.string.preview_rdp_connect_error
                                 -14->R.string.preview_rdp_session_error
                                 -11->R.string.preview_rdp_init_error
@@ -1230,9 +1236,11 @@ class StartPreviewActivity : Activity() {
             var certificateHud:Pair<String,String>?=null
             fun setCertificateHud(title:String?,detail:String="") {
                 certificateHud=title?.let{it to detail}
-                loginPoseLayout?.setCertificateNotice(title,detail)
+                if(pageId==pageGeneration) loginPoseLayout?.setCertificateNotice(title,detail)
             }
-            fun showCertificate(endpoint:RdpEndpoint,user:String,domain:String,observed:ByteArray,changed:Boolean) {
+            fun showCertificate(endpoint:RdpEndpoint,user:String,domain:String,observed:RdpCertificateObservation,prior:ByteArray?) {
+                val pin=observed.sha256
+                val changed=rdpCertificateChanged(prior,pin)
                 if(isDestroyed || stage!=4 || pageId!=pageGeneration || !activityResumed || !glassesPresent()) {
                     setCertificateHud(null);return
                 }
@@ -1241,7 +1249,6 @@ class StartPreviewActivity : Activity() {
                 if(loginMouseCaptured)scroll.releasePointerCapture()
                 val imm=getSystemService(android.view.inputmethod.InputMethodManager::class.java)
                 imm.hideSoftInputFromWindow(scroll.windowToken,0)
-                val pin=observed.copyOfRange(0,32)
                 val dialog=android.app.Dialog(this)
                 dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
                 val content=LinearLayout(this).apply {
@@ -1263,15 +1270,16 @@ class StartPreviewActivity : Activity() {
                 })
                 fun fingerprint(name:String,bytes:ByteArray) {
                     append(label(name,PreviewTokens.medium,bold=true),PreviewTokens.space16)
-                    append(label(bytes.joinToString(""){"%02X".format(it.toInt() and 255)}.chunked(16).joinToString("\n"),
-                        PreviewTokens.medium).apply{
+                    append(label(rdpDisplayFingerprint(bytes),
+                        PreviewTokens.small).apply{
                         typeface=Typeface.create(PreviewTokens.monoTypeface,Typeface.NORMAL)
                         setTextIsSelectable(true)
                         importantForAutofill=View.IMPORTANT_FOR_AUTOFILL_NO
                     },PreviewTokens.space4)
                 }
-                fingerprint("SHA-256",pin)
-                fingerprint("SHA-1",observed.copyOfRange(32,52))
+                if(changed && prior!=null) fingerprint(tr(R.string.preview_rdp_cert_previous_sha256),prior)
+                fingerprint(if(changed) tr(R.string.preview_rdp_cert_new_sha256) else "SHA-256",pin)
+                fingerprint("SHA-1",observed.sha1)
                 val actions=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
                 val cancel=button(tr(android.R.string.cancel),false){dialog.dismiss()}
                 val accept=button(tr(R.string.preview_rdp_cert_confirm),true){
@@ -1283,6 +1291,15 @@ class StartPreviewActivity : Activity() {
                     } else dialog.dismiss()
                 }
                 accept.filterTouchesWhenObscured=true
+                // A changed pin deserves a deliberate confirmation, not an accidental tap.
+                accept.isEnabled=!changed
+                accept.alpha=if(changed) 0.5f else 1f
+                val enableAccept=Runnable {
+                    if(dialog.isShowing) {
+                        accept.isEnabled=true
+                        accept.alpha=1f
+                    }
+                }
                 actions.addView(cancel,LinearLayout.LayoutParams(0,-2,1f).apply{marginEnd=dp(PreviewTokens.space4)})
                 actions.addView(accept,LinearLayout.LayoutParams(0,-2,1f).apply{marginStart=dp(PreviewTokens.space4)})
                 append(actions,PreviewTokens.space16)
@@ -1292,11 +1309,15 @@ class StartPreviewActivity : Activity() {
                 dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
                 val cancelDialog:()->Unit={dialog.dismiss()}
                 cancelPendingLogin=cancelDialog
-                dialog.setOnDismissListener{if(cancelPendingLogin===cancelDialog){cancelPendingLogin=null;setCertificateHud(null)}}
+                dialog.setOnDismissListener{
+                    handler.removeCallbacks(enableAccept)
+                    if(cancelPendingLogin===cancelDialog){cancelPendingLogin=null;setCertificateHud(null)}
+                }
                 dialog.show()
+                if(changed) handler.postDelayed(enableAccept,3000)
                 dialog.window?.setLayout((resources.displayMetrics.widthPixels-dp(PreviewTokens.space32)).coerceAtMost(dp(PreviewTokens.maxContent)), -2)
             }
-            fun probeCertificate(endpoint:RdpEndpoint,user:String,domain:String,changed:Boolean) {
+            fun probeCertificate(endpoint:RdpEndpoint,user:String,domain:String,prior:ByteArray?) {
                 if(remoteRunning || cancelPendingLogin!=null)return
                 if(!DirectRdp.available || !DirectRdp.initialize(filesDir.absolutePath)) {
                     remoteStatus.text=tr(R.string.preview_rdp_init_error);remoteStatus.visibility=View.VISIBLE;return
@@ -1316,15 +1337,24 @@ class StartPreviewActivity : Activity() {
                     handler.post {
                         val cancelled=remoteStopping
                         remoteRunning=false;remoteReady=false;remoteStopping=false
+                        // Always retire the old page's notice, but never modify a newer page's HUD.
+                        setCertificateHud(null)
                         if(!isDestroyed && stage==4 && pageId==pageGeneration) {
                             fields.forEach{it.isEnabled=true}
                             formViews.forEach{it.visibility=View.VISIBLE}
                             disconnect.visibility=View.GONE
                             recenter.visibility=View.VISIBLE;resetWizard.visibility=View.VISIBLE
-                            remoteStatus.visibility=if(cancelled || rc==-15) View.GONE else View.VISIBLE
-                            remoteStatus.text=tr(if(rc==-12)R.string.preview_rdp_cert_error else R.string.preview_rdp_connect_error)
-                            if(!cancelled && rc==-15) showCertificate(endpoint,user,domain,observed,changed)
-                            else setCertificateHud(null)
+                            val received=rdpObservedCertificate(rc,observed)
+                            remoteStatus.visibility=if(cancelled || received!=null) View.GONE else View.VISIBLE
+                            remoteStatus.text=tr(when(rc){
+                                -12->R.string.preview_rdp_cert_error
+                                -16->R.string.preview_rdp_cert_expired
+                                -17->R.string.preview_rdp_cert_not_yet_valid
+                                -18->R.string.preview_rdp_cert_invalid
+                                -11->R.string.preview_rdp_init_error
+                                else->R.string.preview_rdp_connect_error
+                            })
+                            if(!cancelled && received!=null) showCertificate(endpoint,user,domain,received,prior)
                         }
                     }
                 }.apply{name="PMSW-Certificate";start()}
@@ -1348,8 +1378,7 @@ class StartPreviewActivity : Activity() {
                 val saved=readPin()
                 val digest=rdpSavedFingerprint(saved,endpoint,rejectedEndpoint)
                 if(digest!=null) startRdp(endpoint,user,domain,digest)
-                else probeCertificate(endpoint,user,domain,
-                    saved.size==2 && rdpEndpoint(saved[0])?.canonical==endpoint.canonical)
+                else probeCertificate(endpoint,user,domain,rdpPriorFingerprint(saved,endpoint))
             }
             body.isFocusableInTouchMode=true
             body.requestFocus()

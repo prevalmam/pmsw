@@ -60,7 +60,7 @@ For the PC address, use a hostname (including underscores), an IPv4 address, or 
 
 Calibration settings are kept locally. To recognize a previously calibrated pair of glasses, the app stores a salted hash of its serial identifier (the legacy plaintext serial is removed), not the serial itself; it is not sent externally. The random salt is local to this installation.
 
-A saved certificate fingerprint is used only for its associated endpoint. If a renewed server certificate no longer matches, independently verify the new SHA-256 fingerprint on the Windows PC or with its administrator, then use the certificate-update prompt. Verification cannot be skipped, and a new fingerprint is saved only after a successful connection.
+A saved certificate fingerprint is used only for its associated endpoint. If a renewed server certificate no longer matches, independently verify the new SHA-256 fingerprint on the Windows PC or with its administrator, then use the certificate-update prompt, which shows the previous and new SHA-256 fingerprints. An expired or not-yet-valid certificate blocks the connection. Verification cannot be skipped, and a new fingerprint is saved only after a successful connection.
 
 For password-manager autofill, use the phone screen. The app does not copy the system password-manager chooser to the glasses. Brief Android interruptions release held input without immediately disconnecting RDP. If the activity remains stopped for ten seconds, the session closes; system back navigation or unplugging the glasses disconnects immediately.
 
