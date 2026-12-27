@@ -14,6 +14,7 @@
 #include <winpr/synch.h>
 #include <openssl/pem.h>
 #include <openssl/crypto.h>
+#include "input_queue.h"
 
 enum { RDP_WIDTH=1920, RDP_HEIGHT=1080, RDP_BYTES=RDP_WIDTH*RDP_HEIGHT*4 };
 typedef struct {
@@ -29,28 +30,15 @@ static rdpContext* abortable;
 static uint8_t* frame;
 static unsigned generation;
 
-enum { KEY_QUEUE_CAP = 256, KEY_SCAN_LIMIT = 512 };
-typedef struct {
-    BOOL mouse;
-    UINT32 code;
-    BOOL down, repeat;
-    UINT16 x,y;
-    unsigned buttons;
-    int wheel;
-    BOOL horizontal;
-} QueuedInput;
-
 static pthread_mutex_t key_guard=PTHREAD_MUTEX_INITIALIZER;
-static QueuedInput keys[KEY_QUEUE_CAP];
-static unsigned key_count;
-static BOOL key_ready, key_release, mouse_release;
+static InputQueue queue;
+static BOOL key_ready;
 static HANDLE key_event;
 
-static void enqueue(QueuedInput item) {
-    // Drop a saturated queue safely: release every held input before new input.
-    if(key_count==KEY_QUEUE_CAP) { key_count=0; key_release=TRUE;mouse_release=TRUE; }
-    keys[key_count++]=item;
+static BOOL enqueue(QueuedInput item) {
+    if(!queue_push(&queue,item)) return FALSE;
     (void)SetEvent(key_event);
+    return TRUE;
 }
 
 JNIEXPORT jboolean JNICALL Java_com_prevalmam_pmsw_rdp_DirectRdp_sendKey(
@@ -58,8 +46,7 @@ JNIEXPORT jboolean JNICALL Java_com_prevalmam_pmsw_rdp_DirectRdp_sendKey(
     (void)e;(void)self;
     if(code<=0 || code>=KEY_SCAN_LIMIT) return JNI_FALSE;
     pthread_mutex_lock(&key_guard);
-    const BOOL ready=key_ready;
-    if(ready)enqueue((QueuedInput){.code=(UINT32)code,.down=down,.repeat=repeat});
+    const BOOL ready=key_ready && enqueue((QueuedInput){.code=(UINT32)code,.down=down,.repeat=repeat});
     pthread_mutex_unlock(&key_guard);
     return ready?JNI_TRUE:JNI_FALSE;
 }
@@ -70,20 +57,14 @@ JNIEXPORT jboolean JNICALL Java_com_prevalmam_pmsw_rdp_DirectRdp_sendMouse(
     if(x<0 || y<0 || x>=RDP_WIDTH || y>=RDP_HEIGHT || buttons<0 || buttons>31 ||
        wheel< -255 || wheel>255) return JNI_FALSE;
     pthread_mutex_lock(&key_guard);
-    const BOOL ready=key_ready;
+    BOOL ready=key_ready;
     if(ready) {
         QueuedInput item={.mouse=TRUE,.x=(UINT16)x,.y=(UINT16)y,.buttons=(unsigned)buttons,
                           .wheel=wheel,.horizontal=horizontal};
-        enqueue(item);
+        ready=enqueue(item);
     }
     pthread_mutex_unlock(&key_guard);
     return ready?JNI_TRUE:JNI_FALSE;
-}
-
-static void discard_type(BOOL mouse) {
-    unsigned next=0;
-    for(unsigned i=0;i<key_count;i++)if(keys[i].mouse!=mouse)keys[next++]=keys[i];
-    key_count=next;
 }
 
 JNIEXPORT void JNICALL Java_com_prevalmam_pmsw_rdp_DirectRdp_releaseKeys(
@@ -91,8 +72,7 @@ JNIEXPORT void JNICALL Java_com_prevalmam_pmsw_rdp_DirectRdp_releaseKeys(
     (void)e;(void)self;
     pthread_mutex_lock(&key_guard);
     if(key_ready) {
-        discard_type(FALSE);
-        key_release=TRUE;
+        queue_release(&queue,false);
         (void)SetEvent(key_event);
     }
     pthread_mutex_unlock(&key_guard);
@@ -103,8 +83,7 @@ JNIEXPORT void JNICALL Java_com_prevalmam_pmsw_rdp_DirectRdp_releaseMouse(
     (void)e;(void)self;
     pthread_mutex_lock(&key_guard);
     if(key_ready) {
-        discard_type(TRUE);
-        mouse_release=TRUE;
+        queue_release(&queue,true);
         (void)SetEvent(key_event);
     }
     pthread_mutex_unlock(&key_guard);
@@ -136,11 +115,8 @@ static BOOL send_buttons(rdpInput* input,HeldInput* held,unsigned buttons) {
 static BOOL send_queued_keys(rdpInput* input,HeldInput* held) {
     QueuedInput queued[KEY_QUEUE_CAP];
     pthread_mutex_lock(&key_guard);
-    const unsigned count=key_count;
-    const BOOL release=key_release, release_mouse=mouse_release;
-    memcpy(queued,keys,count*sizeof(*queued));
-    key_count=0;
-    key_release=FALSE;mouse_release=FALSE;
+    bool release, release_mouse;
+    const unsigned count=queue_take(&queue,queued,&release,&release_mouse);
     pthread_mutex_unlock(&key_guard);
     if(release) for(UINT32 c=1;c<KEY_SCAN_LIMIT;c++) if(held->held[c]) {
         if(!freerdp_input_send_keyboard_event_ex(input,FALSE,FALSE,c)) return FALSE;
@@ -159,6 +135,13 @@ static BOOL send_queued_keys(rdpInput* input,HeldInput* held) {
                 if(!freerdp_input_send_mouse_event(input,flags,k.x,k.y))return FALSE;
             }
         } else {
+            // Pause has a special E1-prefixed sequence and no corresponding
+            // key-up packet. The FreeRDP helper emits the complete event.
+            if(k.code==RDP_SCANCODE_PAUSE) {
+                if(k.down && !k.repeat && !freerdp_input_send_keyboard_pause_event(input))
+                    return FALSE;
+                continue;
+            }
             if(!held->held[k.code] && !k.down) continue;
             if(!freerdp_input_send_keyboard_event_ex(input,k.down,k.repeat && held->held[k.code],k.code))
                 return FALSE;
@@ -208,13 +191,13 @@ static BOOL post_connect(freerdp* instance) {
 
 static void post_disconnect(freerdp* instance) { gdi_free(instance); }
 
-static BOOL configure(rdpSettings* s,const char* host,const char* user,const char* domain,
+static BOOL configure(rdpSettings* s,const char* host,UINT32 port,const char* user,const char* domain,
                       const char* password) {
     return freerdp_settings_set_string(s,FreeRDP_ServerHostname,host) &&
            freerdp_settings_set_string(s,FreeRDP_Username,user) &&
            freerdp_settings_set_string(s,FreeRDP_Domain,domain) &&
            freerdp_settings_set_string(s,FreeRDP_Password,password) &&
-           freerdp_settings_set_uint32(s,FreeRDP_ServerPort,3389) &&
+           freerdp_settings_set_uint32(s,FreeRDP_ServerPort,port) &&
            freerdp_settings_set_uint32(s,FreeRDP_DesktopWidth,RDP_WIDTH) &&
            freerdp_settings_set_uint32(s,FreeRDP_DesktopHeight,RDP_HEIGHT) &&
            freerdp_settings_set_uint32(s,FreeRDP_ColorDepth,32) &&
@@ -224,7 +207,53 @@ static BOOL configure(rdpSettings* s,const char* host,const char* user,const cha
            freerdp_settings_set_bool(s,FreeRDP_RdpSecurity,FALSE) &&
            freerdp_settings_set_bool(s,FreeRDP_AutoReconnectionEnabled,FALSE) &&
            freerdp_settings_set_bool(s,FreeRDP_SupportGraphicsPipeline,FALSE) &&
-           freerdp_settings_set_bool(s,FreeRDP_DesktopResize,FALSE);
+           freerdp_settings_set_bool(s,FreeRDP_DesktopResize,FALSE) &&
+           freerdp_settings_set_bool(s,FreeRDP_RedirectClipboard,FALSE) &&
+           freerdp_settings_set_bool(s,FreeRDP_RedirectDrives,FALSE) &&
+           freerdp_settings_set_bool(s,FreeRDP_RedirectHomeDrive,FALSE) &&
+           freerdp_settings_set_bool(s,FreeRDP_RedirectPrinters,FALSE) &&
+           freerdp_settings_set_bool(s,FreeRDP_RedirectSmartCards,FALSE) &&
+           freerdp_settings_set_bool(s,FreeRDP_RedirectWebAuthN,FALSE) &&
+           freerdp_settings_set_bool(s,FreeRDP_RedirectSerialPorts,FALSE) &&
+           freerdp_settings_set_bool(s,FreeRDP_RedirectParallelPorts,FALSE) &&
+           freerdp_settings_set_bool(s,FreeRDP_DeviceRedirection,FALSE) &&
+           freerdp_settings_set_bool(s,FreeRDP_AudioPlayback,FALSE) &&
+           freerdp_settings_set_bool(s,FreeRDP_AudioCapture,FALSE) &&
+           freerdp_settings_set_bool(s,FreeRDP_RemoteConsoleAudio,FALSE) &&
+           freerdp_settings_set_bool(s,FreeRDP_SupportDynamicChannels,FALSE) &&
+           freerdp_settings_set_bool(s,FreeRDP_SupportVideoOptimized,FALSE) &&
+           freerdp_settings_set_bool(s,FreeRDP_GatewayEnabled,FALSE) &&
+           freerdp_settings_set_uint32(s,FreeRDP_ProxyType,PROXY_TYPE_IGNORE) &&
+           freerdp_settings_set_bool(s,FreeRDP_RemoteCredentialGuard,FALSE) &&
+           freerdp_settings_set_bool(s,FreeRDP_RestrictedAdminModeRequired,FALSE) &&
+           freerdp_settings_set_bool(s,FreeRDP_SmartcardLogon,FALSE) &&
+           // Normal Windows NLA password logon requires CredSSP to send
+           // credentials to the independently pinned endpoint. Setting this
+           // flag TRUE would send empty credentials, not provide a working
+           // password login. No separate credential-redirection channel.
+           freerdp_settings_set_bool(s,FreeRDP_DisableCredentialsDelegation,FALSE) &&
+           freerdp_settings_set_uint32(s,FreeRDP_TcpConnectTimeout,15000) &&
+           freerdp_settings_set_uint32(s,FreeRDP_TcpAckTimeout,15000) &&
+           // Detect dead connections without disconnecting healthy idle sessions.
+           freerdp_settings_set_bool(s,FreeRDP_TcpKeepAlive,TRUE) &&
+           freerdp_settings_set_uint32(s,FreeRDP_TcpKeepAliveDelay,30) &&
+           freerdp_settings_set_uint32(s,FreeRDP_TcpKeepAliveInterval,10) &&
+           freerdp_settings_set_uint32(s,FreeRDP_TcpKeepAliveRetries,3);
+}
+
+typedef struct {
+    rdpContext* context;
+    HANDLE finished;
+    _Atomic bool timed_out;
+} ConnectDeadline;
+
+static void* connect_watchdog(void* arg) {
+    ConnectDeadline* deadline=arg;
+    if(WaitForSingleObject(deadline->finished,45000)==WAIT_TIMEOUT) {
+        atomic_store(&deadline->timed_out,true);
+        (void)freerdp_abort_connect_context(deadline->context);
+    }
+    return NULL;
 }
 
 JNIEXPORT void JNICALL Java_com_prevalmam_pmsw_rdp_DirectRdp_abort(JNIEnv* e,jobject self) {
@@ -256,9 +285,10 @@ JNIEXPORT jint JNICALL Java_com_prevalmam_pmsw_rdp_DirectRdp_copyFrame(
 }
 
 JNIEXPORT jint JNICALL Java_com_prevalmam_pmsw_rdp_DirectRdp_connect(
-        JNIEnv* e,jobject self,jstring jhost,jstring juser,jstring jdomain,
+        JNIEnv* e,jobject self,jstring jhost,jint port,jstring juser,jstring jdomain,
         jbyteArray jpassword,jbyteArray jpin) {
     (void)self;
+    if(port<1 || port>65535) return -11;
     if(atomic_exchange(&running,1)) return -10;
     freerdp* instance=NULL;
     char pass[513]={0};
@@ -282,7 +312,7 @@ JNIEXPORT jint JNICALL Java_com_prevalmam_pmsw_rdp_DirectRdp_connect(
     context_created=1;
     DirectContext* dc=(DirectContext*)instance->context;
     (*e)->GetByteArrayRegion(e,jpin,0,32,(jbyte*)dc->pin);
-    if((*e)->ExceptionCheck(e) || !configure(instance->context->settings,host,user,domain,pass)) goto done;
+    if((*e)->ExceptionCheck(e) || !configure(instance->context->settings,host,(UINT32)port,user,domain,pass)) goto done;
     OPENSSL_cleanse(pass,sizeof(pass));
     pthread_mutex_lock(&guard);
     frame=malloc(RDP_BYTES);
@@ -290,10 +320,31 @@ JNIEXPORT jint JNICALL Java_com_prevalmam_pmsw_rdp_DirectRdp_connect(
     generation=0;
     pthread_mutex_unlock(&guard);
     if(!frame || atomic_load(&halted)) goto done;
-    if(!freerdp_connect(instance)) { rc=dc->pin_rejected?-12:-13; goto done; }
+    // FreeRDP's TCP connect/ACK deadlines do not bound a silent TLS/NLA
+    // handshake. Abort a stalled initial handshake, but retire the watchdog
+    // immediately after connect; an established idle desktop is not an error.
+    ConnectDeadline deadline={.context=instance->context};
+    atomic_init(&deadline.timed_out,false);
+    deadline.finished=CreateEvent(NULL,TRUE,FALSE,NULL);
+    pthread_t watchdog;
+    if(!deadline.finished) goto done;
+    if(pthread_create(&watchdog,NULL,connect_watchdog,&deadline)!=0) {
+        CloseHandle(deadline.finished);
+        goto done;
+    }
+    const BOOL connected=freerdp_connect(instance);
+    (void)SetEvent(deadline.finished);
+    pthread_join(watchdog,NULL);
+    CloseHandle(deadline.finished);
+    if(!connected || atomic_load(&deadline.timed_out)) {
+        if(connected) (void)freerdp_disconnect(instance);
+        rc=dc->pin_rejected?-12:-13;
+        goto done;
+    }
     rc=0;
     HeldInput held={0};
     pthread_mutex_lock(&key_guard);
+    queue=(InputQueue){0};
     key_event=CreateEvent(NULL,FALSE,FALSE,NULL);
     key_ready=key_event!=NULL;
     pthread_mutex_unlock(&key_guard);
@@ -308,14 +359,13 @@ JNIEXPORT jint JNICALL Java_com_prevalmam_pmsw_rdp_DirectRdp_connect(
     }
     pthread_mutex_lock(&key_guard);
     key_ready=FALSE;
-    key_count=0;
-    key_release=TRUE;mouse_release=TRUE;
+    queue=(InputQueue){.release_keys=true,.release_mouse=true};
     if(key_event) { CloseHandle(key_event); key_event=NULL; }
     pthread_mutex_unlock(&key_guard);
     if(rc==0) (void)send_queued_keys(instance->context->input,&held);
     else {
         pthread_mutex_lock(&key_guard);
-        key_release=FALSE;mouse_release=FALSE;
+        queue=(InputQueue){0};
         pthread_mutex_unlock(&key_guard);
     }
     (void)freerdp_disconnect(instance);
@@ -347,7 +397,7 @@ JNIEXPORT jboolean JNICALL Java_com_prevalmam_pmsw_rdp_DirectRdp_initialize(
     if(!instance) return JNI_FALSE;
     instance->ContextSize=sizeof(DirectContext);
     BOOL created=freerdp_context_new(instance);
-    BOOL configured=created && configure(instance->context->settings,"localhost","probe","","probe");
+    BOOL configured=created && configure(instance->context->settings,"localhost",3389,"probe","","probe");
     if(created) freerdp_context_free(instance);
     freerdp_free(instance);
     return configured?JNI_TRUE:JNI_FALSE;

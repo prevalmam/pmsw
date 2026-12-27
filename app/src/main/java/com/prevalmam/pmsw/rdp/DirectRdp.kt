@@ -13,7 +13,7 @@ internal object DirectRdp {
     external fun sendMouse(x: Int, y: Int, buttons: Int, wheel: Int, horizontal: Boolean): Boolean
     external fun releaseMouse()
     external fun prepare()
-    external fun connect(host: String, user: String, domain: String, password: ByteArray, pin: ByteArray): Int
+    external fun connect(host: String, port: Int, user: String, domain: String, password: ByteArray, pin: ByteArray): Int
     external fun copyFrame(bitmap: Bitmap,latest: Int): Int
     external fun abort()
 }
@@ -33,11 +33,4 @@ internal class DirectSession {
         }
         return if(last==0)null else image
     }
-}
-
-/** Only an explicit, independent SHA-256 fingerprint, never TOFU or ignore-cert. */
-internal fun rdpFingerprint(text: String): ByteArray? {
-    val hex=text.replace(":","").replace(" ","")
-    if(!hex.matches(Regex("[0-9a-fA-F]{64}")))return null
-    return ByteArray(32){ i -> hex.substring(i*2,i*2+2).toInt(16).toByte() }
 }

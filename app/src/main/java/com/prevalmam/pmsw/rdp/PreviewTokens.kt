@@ -2,6 +2,9 @@ package com.prevalmam.pmsw.rdp
 
 import android.graphics.Color
 
+// Common focal scale for projected guide and RDP geometry.
+internal const val MOTION_SCALE = 1.2
+
 /** Native UI tokens adapted from html-tool-design; graph dimensions are local exceptions. */
 internal object PreviewTokens {
     val white=Color.WHITE

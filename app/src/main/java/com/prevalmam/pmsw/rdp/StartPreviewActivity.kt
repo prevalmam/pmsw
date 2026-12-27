@@ -34,7 +34,7 @@ import android.widget.TableRow
 import android.widget.TextView
 import android.widget.Toast
 
-/** Isolated UI prototype. The production RDP launcher and engine are unchanged. */
+/** Production onboarding and direct RDP workflow. */
 class StartPreviewActivity : Activity() {
 
     private fun dp(value: Int): Int =
@@ -52,17 +52,42 @@ class StartPreviewActivity : Activity() {
         val device=usb.deviceList.values.firstOrNull{it.vendorId==0x35ca && it.productId==0x1301} ?: return ""
         return try{if(usb.hasPermission(device)) device.serialNumber ?: "" else ""}catch(_:Exception){""}
     }
+    // A per-install random salt avoids storing a hardware serial or a globally
+    // correlatable identifier. Migrate the old preference before any use.
+    private fun deviceIdentity(serial:String):String {
+        if(serial.isBlank()) return ""
+        val prefs=settings()
+        val salt=prefs.getString("device_identity_salt",null) ?: ByteArray(32).also {
+            java.security.SecureRandom().nextBytes(it)
+        }.joinToString(""){"%02x".format(it.toInt() and 255)}.also {
+            prefs.edit().putString("device_identity_salt",it).commit()
+        }
+        return java.security.MessageDigest.getInstance("SHA-256")
+            .digest((salt+":"+serial).toByteArray(Charsets.UTF_8))
+            .joinToString(""){"%02x".format(it.toInt() and 255)}
+    }
+    private fun migrateLegacyIdentity() {
+        val prefs=settings()
+        if(prefs.contains("wizard_device_serial")) {
+            val serial=prefs.getString("wizard_device_serial","").orEmpty()
+            prefs.edit().putString("wizard_device_hash",deviceIdentity(serial))
+                .remove("wizard_device_serial").commit()
+        }
+        // The calibration diagnostic never reads the old device serial.
+        getSharedPreferences("previewCalibration",MODE_PRIVATE).edit()
+            .remove("device_serial").apply()
+    }
     private fun rememberCompletedSetup() {
         val serial=glassesSerial()
         settings().edit().putBoolean("wizard_completed",true)
-            .putString("wizard_device_serial",serial)
+            .putString("wizard_device_hash",deviceIdentity(serial))
             .putString("wizard_bias",calibrationBias.toString())
             .putInt("wizard_tap_level_7",guide?.tapSensitivity ?: tapLevel).apply()
     }
     private fun restoreCompletedSetup():Boolean {
         if(!settings().getBoolean("wizard_completed",false))return false
         val serial=glassesSerial()
-        if(serial.isBlank() || serial!=settings().getString("wizard_device_serial",""))return false
+        if(serial.isBlank() || deviceIdentity(serial)!=settings().getString("wizard_device_hash",""))return false
         val bias=settings().getString("wizard_bias",null)?.toDoubleOrNull() ?: return false
         if(!bias.isFinite() || kotlin.math.abs(bias)>.2)return false
         calibrationBias=bias
@@ -85,6 +110,19 @@ class StartPreviewActivity : Activity() {
     private var remoteKeys=false
 
     private var phoneWorkShade: PhoneWorkShade?=null
+    private var restoreRemoteCapture:(()->Unit)?=null
+    private var activityResumed=false
+    private var activityStopped=false
+    // Autofill and transient system activities may briefly cover the phone.
+    // A truly backgrounded app will disconnect after this bounded grace period.
+    private val stopInBackground=Runnable {
+        if(activityStopped) {
+            stopRemote()
+            cancelPendingLogin?.invoke()
+            if(stage==4){guide?.loginPoseListener=null;guide?.close()}
+            dismissLoginPresentation()
+        }
+    }
 
     // Only local touchscreen input wakes the phone; remote keyboard/mouse input
     // continues to the existing RDP capture path without restarting the timer.
@@ -105,7 +143,7 @@ class StartPreviewActivity : Activity() {
     private fun setRemoteKeys(enabled:Boolean) {
         if(remoteKeys && !enabled) DirectRdp.releaseKeys()
         remoteKeys=enabled
-        keyboardCapture(enabled && hasWindowFocus())
+        keyboardCapture(enabled && activityResumed && hasWindowFocus())
     }
     private fun stopRemote() {
         phoneWorkShade?.setActive(false)
@@ -117,10 +155,13 @@ class StartPreviewActivity : Activity() {
     }
     override fun onWindowFocusChanged(hasFocus:Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        phoneWorkShade?.setActive(hasFocus && remoteReady && remoteRunning && !remoteStopping)
+        phoneWorkShade?.setActive(hasFocus && activityResumed && remoteReady && remoteRunning && !remoteStopping)
         if(remoteRunning && !hasFocus) {
             DirectRdp.releaseKeys();DirectRdp.releaseMouse();keyboardCapture(false)
-        } else if(remoteReady && remoteKeys && hasFocus) keyboardCapture(true)
+        } else if(remoteReady && remoteKeys && hasFocus && activityResumed) {
+            keyboardCapture(true)
+            restoreRemoteCapture?.invoke()
+        }
     }
     private var loginCaptureChanged: ((Boolean)->Unit)?=null
     private var calibrationBias = 0.0
@@ -187,28 +228,47 @@ class StartPreviewActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        activityResumed=true
+        activityStopped=false
+        handler.removeCallbacks(stopInBackground)
         handler.removeCallbacks(tick)
         handler.post(tick)
         if(stage in 2..4 && !glassesPresent()) { onGlassesLost("resume"); return }
         if (guidePaused && stage == 3) { guidePaused=false; showPage(3) }
         if (stage == 4) guide?.resumeLogin()
+        if(remoteReady && remoteKeys && hasWindowFocus()) {
+            keyboardCapture(true)
+            restoreRemoteCapture?.invoke()
+        }
+        phoneWorkShade?.setActive(hasWindowFocus() && remoteReady && !remoteStopping)
     }
 
     override fun onPause() {
-        handler.removeCallbacks(tick)
-        stopRemote()
-        cancelPendingLogin?.invoke()
+        activityResumed=false
+        phoneWorkShade?.setActive(false)
+        if(remoteRunning) {
+            DirectRdp.releaseKeys();DirectRdp.releaseMouse()
+        }
+        keyboardCapture(false)
         cancelCalibrationUi?.invoke()
         if(stage==3){guidePaused=true;guide?.close()}
-        if(stage==4){guide?.loginPoseListener=null;guide?.close()}
         if(loginMouseCaptured) window.decorView.releasePointerCapture()
-        loginMouseCaptured=false;loginPoseLayout=null
-        dismissLoginPresentation()
+        // Keep the stage-4 presentation and pose worker alive through Autofill.
+        // Do not abort the authenticated session merely because focus was lost.
         super.onPause()
+    }
+
+    override fun onStop() {
+        activityStopped=true
+        handler.removeCallbacks(tick)
+        handler.removeCallbacks(stopInBackground)
+        handler.postDelayed(stopInBackground,10_000L)
+        super.onStop()
     }
 
     override fun onDestroy() {
         handler.removeCallbacks(tick)
+        handler.removeCallbacks(stopInBackground)
         unregisterReceiver(usbReceiver)
         getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
         stopRemote()
@@ -226,7 +286,7 @@ class StartPreviewActivity : Activity() {
     }
 
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        if(remoteReady && remoteKeys && hasWindowFocus() &&
+        if(remoteReady && remoteKeys && activityResumed && hasWindowFocus() &&
             event.device?.isVirtual==false && event.isFromSource(android.view.InputDevice.SOURCE_KEYBOARD)) {
             if(event.keyCode==android.view.KeyEvent.KEYCODE_Z && event.isCtrlPressed && event.isAltPressed && event.isShiftPressed) {
                 if(event.action==android.view.KeyEvent.ACTION_DOWN && event.repeatCount==0) {
@@ -253,6 +313,7 @@ class StartPreviewActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         setTheme(android.R.style.Theme_Material_Light_NoActionBar)
         super.onCreate(savedInstanceState)
+        migrateLegacyIdentity()
         window.statusBarColor = PreviewTokens.white
         window.navigationBarColor = PreviewTokens.white
         window.decorView.systemUiVisibility =
@@ -270,6 +331,33 @@ class StartPreviewActivity : Activity() {
         getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener,handler)
     }
 
+    private fun showLicenses(localized:Context) {
+        val entries=mutableListOf<Pair<String,String>>()
+        for(dir in listOf("third-party","viture")) {
+            for(name in assets.list(dir).orEmpty().sorted()) {
+                try {
+                    val text=assets.open("$dir/$name").bufferedReader(Charsets.UTF_8).use{it.readText()}
+                    entries.add("$dir/$name" to text)
+                } catch(_:Exception) { }
+            }
+        }
+        val builder=android.app.AlertDialog.Builder(this)
+            .setTitle(localized.getString(R.string.preview_licenses))
+            .setNegativeButton(android.R.string.cancel,null)
+        if(entries.isEmpty()) builder.setMessage(localized.getString(R.string.preview_no_licenses))
+        else builder.setItems(entries.map{it.first}.toTypedArray()){_,i->
+            val text=TextView(this).apply{
+                setPadding(dp(16),dp(8),dp(16),dp(8))
+                setTextIsSelectable(true)
+                this.text=entries[i].second
+            }
+            val scroll=ScrollView(this).apply{addView(text)}
+            android.app.AlertDialog.Builder(this).setTitle(entries[i].first)
+                .setView(scroll).setPositiveButton(android.R.string.ok,null).show()
+        }
+        builder.show()
+    }
+
     private fun showPage(page: Int) {
         phoneWorkShade?.setActive(false)
         phoneWorkShade=null
@@ -277,7 +365,7 @@ class StartPreviewActivity : Activity() {
         cancelPendingLogin?.invoke()
         cancelCalibrationUi?.invoke()
         if(loginMouseCaptured) window.decorView.releasePointerCapture()
-        loginMouseCaptured=false;loginPoseLayout=null;loginCaptureChanged=null
+        loginMouseCaptured=false;loginPoseLayout=null;loginCaptureChanged=null;restoreRemoteCapture=null
         dismissLoginPresentation()
         val previousGuide = guide
         val transferred=page==4 && previousGuide?.handoffToLogin()==true
@@ -392,6 +480,12 @@ class StartPreviewActivity : Activity() {
         add(button(tr(R.string.preview_begin), true) {
             showPage(1)
         })
+        gap(PreviewTokens.space8)
+        add(label(tr(R.string.preview_licenses),PreviewTokens.small,PreviewTokens.gray).apply {
+            setPadding(0,dp(PreviewTokens.space8),0,dp(PreviewTokens.space8))
+            setOnClickListener{showLicenses(localized)}
+            isFocusable=true
+        })
         } else if (stage == 1) {
             add(label(tr(R.string.preview_glasses_title), PreviewTokens.large, bold = true))
             gap(PreviewTokens.space16)
@@ -447,6 +541,11 @@ class StartPreviewActivity : Activity() {
                 else {quickStart=false;showPage(2)}
             }
             add(next)
+            gap(PreviewTokens.space8)
+            add(label(tr(R.string.preview_licenses),PreviewTokens.small,PreviewTokens.gray).apply{
+                setPadding(0,dp(8),0,dp(8));isFocusable=true
+                setOnClickListener{showLicenses(localized)}
+            })
             fun setStatus(view: TextView, ok: Boolean, waiting: Int) {
                 view.text = if (ok) tr(R.string.preview_confirmed) else tr(waiting)
                 val attention = !ok && waiting != R.string.preview_waiting
@@ -659,10 +758,8 @@ class StartPreviewActivity : Activity() {
                     android.util.Log.i("PMSW","GUIDE provisional bias=$calibrationBias")
                     // Save the measured coefficient only after passing all checks.
                     // This is private preview state and is not consumed by the working RDP app.
-                    val identity=try{selected?.serialNumber ?: ""}catch(_:Exception){""}
                     getSharedPreferences("previewCalibration",MODE_PRIVATE).edit()
                         .putString("yaw_deg_per_second",outcome.slope.toString())
-                        .putString("device_serial",identity)
                         .putLong("measured_at",System.currentTimeMillis())
                         .apply()
                     actionButton(tr(R.string.preview_next),true){continuePreview()}
@@ -854,6 +951,11 @@ class StartPreviewActivity : Activity() {
             lateinit var beginConnection:()->Unit
             val connectButton=button(tr(R.string.preview_rdp_connect),true){beginConnection()}
             add(connectButton)
+            add(label(tr(R.string.preview_licenses),PreviewTokens.small,PreviewTokens.gray).apply {
+                setPadding(0,dp(PreviewTokens.space8),0,dp(PreviewTokens.space8))
+                setOnClickListener{if(!remoteRunning && cancelPendingLogin==null)showLicenses(localized)}
+                isFocusable=true
+            })
             val formViews=(0 until body.childCount).map{body.getChildAt(it)}
             fun addConnectionAction(view:View) {
                 body.addView(view,LinearLayout.LayoutParams(-1,-2).apply{
@@ -951,10 +1053,16 @@ class StartPreviewActivity : Activity() {
             sizeGroup.addView(sizeTicks,LinearLayout.LayoutParams(-1,-2))
             addConnectionAction(sizeGroup)
             addConnectionAction(disconnect)
-            val pinFile=java.io.File(filesDir,"direct-host.txt")
-            val known=try{pinFile.readLines()}catch(_:Exception){emptyList()}
+            restoreRemoteCapture={
+                if(remoteReady && remoteKeys && activityResumed && scroll.hasWindowFocus() &&
+                    !scroll.hasPointerCapture()) scroll.requestPointerCapture()
+            }
+            val pinFile=android.util.AtomicFile(java.io.File(filesDir,"direct-host.txt"))
+            fun readPin()=try{pinFile.openRead().bufferedReader(Charsets.UTF_8).use{it.readLines()}}catch(_:Exception){emptyList()}
+            var rejectedEndpoint:String?=null
+            val known=readPin()
             if(known.size==2 && rdpFingerprint(known[1])!=null) fields[0].setText(known[0])
-            fun startRdp(host:String,user:String,domain:String,pin:ByteArray) {
+            fun startRdp(endpoint:RdpEndpoint,user:String,domain:String,pin:ByteArray) {
                 if(remoteRunning || cancelPendingLogin!=null) return
                 val plane=loginPoseLayout
                 if(plane==null || guide?.loginReady()!=true) {
@@ -980,7 +1088,7 @@ class StartPreviewActivity : Activity() {
                         else if(loginPoseLayout!=null && guide?.loginReady()==true) {
                             finishWait()
                             android.util.Log.i("PMSW","UI RDP pose ready after wait")
-                            startRdp(host,user,domain,pin)
+                            startRdp(endpoint,user,domain,pin)
                         } else if(System.nanoTime()>=deadline) {
                             finishWait()
                             remoteStatus.text=tr(R.string.preview_guide_error_body)
@@ -1033,16 +1141,23 @@ class StartPreviewActivity : Activity() {
                         sizeGroup.visibility=View.VISIBLE
                         disconnect.text=tr(R.string.preview_rdp_disconnect)
                         setRemoteKeys(true)
-                        if(!scroll.hasPointerCapture())scroll.requestPointerCapture()
-                        phoneWorkShade?.setActive(hasWindowFocus())
-                        // Only the explicitly checked host pin is stored, not credentials.
-                        try{pinFile.writeText(host+"\n"+pin.joinToString(""){ "%02x".format(it.toInt() and 255) }+"\n")}catch(_:Exception){}
+                        restoreRemoteCapture?.invoke()
+                        phoneWorkShade?.setActive(activityResumed && hasWindowFocus())
+                        // Replace a saved pin only after the independently verified
+                        // fingerprint was accepted and a valid session delivered a frame.
+                        rejectedEndpoint=null
+                        var stream:java.io.FileOutputStream?=null
+                        try {
+                            stream=pinFile.startWrite()
+                            stream.write((endpoint.canonical+"\n"+pin.joinToString(""){"%02x".format(it.toInt() and 255)}+"\n").toByteArray(Charsets.UTF_8))
+                            pinFile.finishWrite(stream)
+                        } catch(_:Exception) { stream?.let{pinFile.failWrite(it)} }
                         android.util.Log.i("PMSW","UI RDP first frame (content not logged)")
                     }
                 }
                 DirectRdp.prepare()
                 Thread {
-                    val rc=try{DirectRdp.connect(host,user,domain,secret,pin)}catch(_:Exception){-11}
+                    val rc=try{DirectRdp.connect(endpoint.host,endpoint.port,user,domain,secret,pin)}catch(_:Exception){-11}
                     finally{secret.fill(0)}
                     handler.post {
                         if(!remoteReady && autofill.isEnabled) autofill.cancel()
@@ -1057,6 +1172,7 @@ class StartPreviewActivity : Activity() {
                         // skip UI restoration when the actual page has changed.
                         if(!isDestroyed && stage==4 && pageId==pageGeneration) {
                             plane.stopWork()
+                            if(rc == -12) rejectedEndpoint=endpoint.canonical
                             formViews.forEach{it.visibility=View.VISIBLE}
                             disconnect.visibility=View.GONE
                             mouseToggle.visibility=View.GONE
@@ -1076,9 +1192,9 @@ class StartPreviewActivity : Activity() {
             }
             beginConnection=connectAction@{
                 if(remoteRunning || cancelPendingLogin!=null)return@connectAction
-                val host=fields[0].text.toString().trim()
+                val endpoint=rdpEndpoint(fields[0].text.toString())
                 val account=fields[1].text.toString().trim()
-                if(!host.matches(Regex("[a-zA-Z0-9.-]{1,253}"))) {
+                if(endpoint==null) {
                     fields[0].error=tr(R.string.preview_rdp_host_error);return@connectAction
                 }
                 if(account.isEmpty() || fields[2].text.isEmpty()) {
@@ -1087,10 +1203,12 @@ class StartPreviewActivity : Activity() {
                 val separator=account.indexOf(92.toChar())
                 val domain=if(separator>=0)account.substring(0,separator) else ""
                 val user=if(separator>=0)account.substring(separator+1) else account
-                if(user.isBlank()) {fields[1].error=tr(R.string.preview_rdp_input_error);return@connectAction}
-                val saved=try{pinFile.readLines()}catch(_:Exception){emptyList()}
-                val digest=if(saved.size==2 && saved[0].equals(host,true))rdpFingerprint(saved[1])else null
-                if(digest!=null) startRdp(host,user,domain,digest)
+                if(user.isBlank() || user.contains(92.toChar()) || (separator>=0 && domain.isBlank())) {
+                    fields[1].error=tr(R.string.preview_rdp_input_error);return@connectAction
+                }
+                val saved=readPin()
+                val digest=rdpSavedFingerprint(saved,endpoint,rejectedEndpoint)
+                if(digest!=null) startRdp(endpoint,user,domain,digest)
                 else {
                     if(loginMouseCaptured)scroll.releasePointerCapture()
                     val pinInput=android.widget.EditText(this).apply {
@@ -1108,7 +1226,7 @@ class StartPreviewActivity : Activity() {
                         dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                             val p=rdpFingerprint(pinInput.text.toString())
                             if(p==null)pinInput.error="SHA-256"
-                            else{dialog.dismiss();startRdp(host,user,domain,p)}
+                            else{dialog.dismiss();startRdp(endpoint,user,domain,p)}
                         }
                     }
                     dialog.show()
@@ -1260,6 +1378,7 @@ class StartPreviewActivity : Activity() {
                     p.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
                     p.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                     p.setOnDismissListener { if(loginPresentation===p) {
+                        if(remoteRunning)stopRemote()
                         loginPresentation=null
                         loginPoseLayout=null
                         poseGuide?.loginPoseListener=null
@@ -1277,7 +1396,7 @@ class StartPreviewActivity : Activity() {
                 } catch(e:Exception) { guide?.loginPoseListener=null; loginPresentation=null; android.util.Log.w("PMSW","LOGIN presentation failed",e) }
             }
             }
-            refreshHardware={if(glassesPresent())showLoginMirror()}
+            refreshHardware={if(!activityStopped && glassesPresent())showLoginMirror()}
             showLoginMirror()
             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         } else {

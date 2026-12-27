@@ -91,14 +91,14 @@
     <string name="preview_mouse_capture">マウスをグラスに固定する</string>
     <string name="preview_mouse_release">マウスの固定を解除する</string>
     <string name="preview_rdp_cert_body">PC側で別途確認した証明書のSHA-256指紋を入力しよう。接続先を安全に確認するために必要です。</string>
-    <string name="preview_rdp_cert_error">証明書が一致しないため、接続を中止しました。</string>
+    <string name="preview_rdp_cert_error">証明書が一致しないため、接続を中止しました。PC側で新しい指紋を確認してから、再度接続しよう。</string>
     <string name="preview_rdp_cert_title">PCの証明書を確認しよう</string>
     <string name="preview_rdp_connect_error">接続できませんでした。PC名・ネットワーク・資格情報を確認しよう。</string>
     <string name="preview_rdp_connected">接続しました</string>
     <string name="preview_rdp_connecting">PCに接続中…</string>
     <string name="preview_rdp_disconnect">切断する</string>
     <string name="preview_rdp_disconnected">切断しました</string>
-    <string name="preview_rdp_host_error">PC名またはIPv4アドレスを確認しよう。</string>
+    <string name="preview_rdp_host_error">PC名、IPv4、IPv6を確認しよう。IPv6でポートを指定する場合は [IPv6]:ポート の形式です。</string>
     <string name="preview_rdp_init_error">RDPを初期化できませんでした。</string>
     <string name="preview_rdp_input_error">ユーザー名とパスワードを確認しよう。</string>
     <string name="preview_rdp_session_error">RDP接続が中断されました。</string>
@@ -139,4 +139,6 @@
     <string name="preview_glasses_detached">グラスが外れました。接続し直して、次へ進もう。</string>
     <string name="preview_work_phone_idle">グラス使用中\nタップで操作を再開</string>
     <string name="preview_work_phone_countdown">暗くなるまで %1$.1f 秒</string>
+    <string name="preview_licenses">オープンソースライセンス</string>
+    <string name="preview_no_licenses">同梱されたライセンス文書が見つかりません。</string>
 </resources>
