@@ -13,7 +13,7 @@ internal object DirectRdp {
     external fun sendMouse(x: Int, y: Int, buttons: Int, wheel: Int, horizontal: Boolean): Boolean
     external fun releaseMouse()
     external fun prepare()
-    external fun connect(host: String, port: Int, user: String, domain: String, password: ByteArray, pin: ByteArray): Int
+    external fun connect(host: String, port: Int, user: String, domain: String, password: ByteArray, pin: ByteArray, observed: ByteArray): Int
     external fun copyFrame(bitmap: Bitmap,latest: Int): Int
     external fun abort()
 }

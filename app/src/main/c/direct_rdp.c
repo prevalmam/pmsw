@@ -21,6 +21,9 @@ typedef struct {
     rdpContext context;
     uint8_t pin[32];
     int pin_rejected;
+    int probe_only;
+    int certificate_status; // 0: not examined, 1: valid, negative: validation error
+    uint8_t observed[52]; // SHA-256 (32) + SHA-1 (20), latter for display only.
 } DirectContext;
 
 static pthread_mutex_t guard=PTHREAD_MUTEX_INITIALIZER;
@@ -159,10 +162,25 @@ static int verify_pin(freerdp* instance,const BYTE* data,size_t len,const char* 
     X509* leaf=bio?PEM_read_bio_X509(bio,NULL,NULL,NULL):NULL;
     unsigned char got[EVP_MAX_MD_SIZE];
     unsigned int bytes=0;
-    const int ok=leaf && X509_cmp_current_time(X509_get0_notBefore(leaf))<0 &&
-        X509_cmp_current_time(X509_get0_notAfter(leaf))>0 &&
-        X509_digest(leaf,EVP_sha256(),got,&bytes)==1 &&
-        bytes==32 && CRYPTO_memcmp(got,dc->pin,32)==0;
+    dc->certificate_status=-18; // malformed certificate or digest
+    if(leaf) {
+        const int before=X509_cmp_current_time(X509_get0_notBefore(leaf));
+        const int after=X509_cmp_current_time(X509_get0_notAfter(leaf));
+        if(before!=0 && after!=0) {
+            if(after<0) dc->certificate_status=-16; // expired
+            else if(before>0) dc->certificate_status=-17; // not yet valid
+            else if(X509_digest(leaf,EVP_sha256(),got,&bytes)==1 && bytes==32) {
+                memcpy(dc->observed,got,32);
+                if(X509_digest(leaf,EVP_sha1(),got,&bytes)==1 && bytes==20) {
+                    memcpy(dc->observed+32,got,20);
+                    dc->certificate_status=1;
+                }
+            }
+        }
+    }
+    // Discovery always rejects TLS before NLA; real credentials are never
+    // supplied until the user has explicitly confirmed the displayed pin.
+    const int ok=!dc->probe_only && dc->certificate_status==1 && CRYPTO_memcmp(dc->observed,dc->pin,32)==0;
     X509_free(leaf);
     BIO_free(bio);
     dc->pin_rejected=!ok;
@@ -184,6 +202,7 @@ static BOOL save_frame(rdpContext* ctx) {
 }
 
 static BOOL post_connect(freerdp* instance) {
+    if(((DirectContext*)instance->context)->probe_only) return FALSE;
     if(!gdi_init(instance,PIXEL_FORMAT_RGBX32)) return FALSE;
     instance->context->update->EndPaint=save_frame;
     return TRUE;
@@ -286,7 +305,7 @@ JNIEXPORT jint JNICALL Java_com_prevalmam_pmsw_rdp_DirectRdp_copyFrame(
 
 JNIEXPORT jint JNICALL Java_com_prevalmam_pmsw_rdp_DirectRdp_connect(
         JNIEnv* e,jobject self,jstring jhost,jint port,jstring juser,jstring jdomain,
-        jbyteArray jpassword,jbyteArray jpin) {
+        jbyteArray jpassword,jbyteArray jpin,jbyteArray jobserved) {
     (void)self;
     if(port<1 || port>65535) return -11;
     if(atomic_exchange(&running,1)) return -10;
@@ -295,8 +314,11 @@ JNIEXPORT jint JNICALL Java_com_prevalmam_pmsw_rdp_DirectRdp_connect(
     const char *host=NULL,*user=NULL,*domain=NULL;
     int rc=-11,context_created=0;
     const jsize length=(*e)->GetArrayLength(e,jpassword);
-    if(length<1 || length>512 || (*e)->GetArrayLength(e,jpin)!=32) goto done;
-    (*e)->GetByteArrayRegion(e,jpassword,0,length,(jbyte*)pass);
+    const jsize pin_length=(*e)->GetArrayLength(e,jpin);
+    const int probe=pin_length==0;
+    if((*e)->GetArrayLength(e,jobserved)!=52 ||
+       (probe ? length!=0 : (length<1 || length>512 || pin_length!=32))) goto done;
+    if(length) (*e)->GetByteArrayRegion(e,jpassword,0,length,(jbyte*)pass);
     if((*e)->ExceptionCheck(e) || memchr(pass,0,(size_t)length)) goto done;
     host=(*e)->GetStringUTFChars(e,jhost,NULL);
     user=(*e)->GetStringUTFChars(e,juser,NULL);
@@ -311,8 +333,12 @@ JNIEXPORT jint JNICALL Java_com_prevalmam_pmsw_rdp_DirectRdp_connect(
     if(!freerdp_context_new(instance)) goto done;
     context_created=1;
     DirectContext* dc=(DirectContext*)instance->context;
-    (*e)->GetByteArrayRegion(e,jpin,0,32,(jbyte*)dc->pin);
-    if((*e)->ExceptionCheck(e) || !configure(instance->context->settings,host,(UINT32)port,user,domain,pass)) goto done;
+    dc->probe_only=probe;
+    if(!probe) (*e)->GetByteArrayRegion(e,jpin,0,32,(jbyte*)dc->pin);
+    if((*e)->ExceptionCheck(e) || !configure(instance->context->settings,host,(UINT32)port,
+        probe?"":user,probe?"":domain,pass)) goto done;
+    if(probe && (!freerdp_settings_set_bool(instance->context->settings,FreeRDP_Authentication,FALSE) ||
+        !freerdp_settings_set_bool(instance->context->settings,FreeRDP_DisableCredentialsDelegation,TRUE))) goto done;
     OPENSSL_cleanse(pass,sizeof(pass));
     pthread_mutex_lock(&guard);
     frame=malloc(RDP_BYTES);
@@ -338,9 +364,16 @@ JNIEXPORT jint JNICALL Java_com_prevalmam_pmsw_rdp_DirectRdp_connect(
     CloseHandle(deadline.finished);
     if(!connected || atomic_load(&deadline.timed_out)) {
         if(connected) (void)freerdp_disconnect(instance);
-        rc=dc->pin_rejected?-12:-13;
+        if(probe && dc->certificate_status==1 && dc->pin_rejected &&
+           !atomic_load(&halted) && !atomic_load(&deadline.timed_out)) {
+            (*e)->SetByteArrayRegion(e,jobserved,0,52,(const jbyte*)dc->observed);
+            rc=(*e)->ExceptionCheck(e)?-11:-15;
+        } else if(dc->pin_rejected && dc->certificate_status<0 && !atomic_load(&halted) &&
+                  !atomic_load(&deadline.timed_out)) rc=dc->certificate_status;
+        else rc=dc->pin_rejected?-12:-13;
         goto done;
     }
+    if(probe) { (void)freerdp_disconnect(instance); goto done; }
     rc=0;
     HeldInput held={0};
     pthread_mutex_lock(&key_guard);

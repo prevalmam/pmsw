@@ -69,6 +69,14 @@ internal class GuidedPoseCheck(
         Log.i("PMSW","TAP sensitivity=$tapSensitivity")
         changed()
     }
+    // The working session can adjust the same threshold without re-entering
+    // the guided setup or changing the calibrated pose.
+    fun setWorkTapSensitivity(level:Int) {
+        if(!loginMode)return
+        tapSensitivity=level.coerceIn(1,PreviewTokens.sensitivityLevelCount)
+        LivePose.setTapSensitivity(tapSensitivity)
+        Log.i("PMSW","TAP work sensitivity=$tapSensitivity")
+    }
     private fun resetSensitivityDwell() {
         sensitivityDirection=0;sensitivityLocked=0;sensitivityProgress=0f;sensitivityHit=0;holdSince=0L
     }

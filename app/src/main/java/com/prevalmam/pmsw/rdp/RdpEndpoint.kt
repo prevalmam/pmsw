@@ -54,7 +54,7 @@ internal fun rdpEndpoint(input:String):RdpEndpoint? {
     return RdpEndpoint(host,port)
 }
 
-/** Only an explicit, independent SHA-256 fingerprint, never TOFU or ignore-cert. */
+/** Parse a SHA-256 certificate pin; never ignore certificate validation. */
 internal fun rdpFingerprint(text: String): ByteArray? {
     val hex=text.replace(":","").replace(" ","")
     if(!hex.matches(Regex("[0-9a-fA-F]{64}")))return null
@@ -62,9 +62,26 @@ internal fun rdpFingerprint(text: String): ByteArray? {
 }
 
 
-// A rejected pin forces a fresh independently verified fingerprint, without
+// A rejected pin forces a fresh explicit certificate confirmation, without
 // deleting or silently replacing the previously trusted pin on failure.
 internal fun rdpSavedFingerprint(saved:List<String>, endpoint:RdpEndpoint,
                                  rejectedCanonical:String?):ByteArray? =
     if(saved.size==2 && rdpEndpoint(saved[0])?.canonical==endpoint.canonical &&
         rejectedCanonical!=endpoint.canonical) rdpFingerprint(saved[1]) else null
+
+/** A prior pin is meaningful only when it is well-formed and endpoint-bound. */
+internal fun rdpPriorFingerprint(saved:List<String>,endpoint:RdpEndpoint):ByteArray? =
+    rdpSavedFingerprint(saved,endpoint,null)
+
+internal data class RdpCertificateObservation(val sha256:ByteArray,val sha1:ByteArray)
+internal fun rdpObservedCertificate(code:Int,bytes:ByteArray):RdpCertificateObservation? =
+    if(code==-15 && bytes.size==52) RdpCertificateObservation(bytes.copyOfRange(0,32),
+        bytes.copyOfRange(32,52)) else null
+
+internal fun rdpCertificateChanged(prior:ByteArray?,pin:ByteArray):Boolean =
+    prior!=null && !prior.contentEquals(pin)
+
+internal fun rdpDisplayFingerprint(bytes:ByteArray):String =
+    bytes.asList().chunked(8).joinToString("\n"){row->
+        row.joinToString(" "){ "%02X".format(Locale.ROOT,it.toInt() and 255) }
+    }
