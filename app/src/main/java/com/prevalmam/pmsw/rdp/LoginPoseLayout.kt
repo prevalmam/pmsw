@@ -71,9 +71,38 @@ internal class LoginPoseLayout(context: Context,private val localized:Context,
     private var mouseInitialized=false
     private var captured=false
     private var work:RdpWorkPanel?=null
+    private var certificateNotice:Pair<String,String>?=null
+    private val certificatePaint=Paint(Paint.ANTI_ALIAS_FLAG).apply{
+        textAlign=Paint.Align.CENTER
+        color=PreviewTokens.white
+    }
+    fun setCertificateNotice(title:String?,detail:String="") {
+        cancelMouse()
+        certificateNotice=title?.let{it to detail}
+        getChildAt(0)?.visibility=if(title==null && work==null)VISIBLE else GONE
+        resetBoundary()
+        invalidate()
+    }
+    private fun drawCertificateNotice(canvas:Canvas,title:String,detail:String) {
+        canvas.drawColor(Color.BLACK)
+        val w=width.toFloat();val h=height.toFloat()
+        fun line(value:String,y:Float,size:Float,bold:Boolean) {
+            if(value.isEmpty())return
+            certificatePaint.typeface=android.graphics.Typeface.create(PreviewTokens.bodyTypeface,
+                if(bold)android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+            certificatePaint.textSize=h*size
+            val textWidth=certificatePaint.measureText(value)
+            if(textWidth>w*.86f)certificatePaint.textSize*=w*.86f/textWidth
+            val fm=certificatePaint.fontMetrics
+            canvas.drawText(value,w/2,y-(fm.ascent+fm.descent)/2,certificatePaint)
+        }
+        line(title,h*.44f,PreviewTokens.loginHudLarge,true)
+        line(detail,h*.55f,PreviewTokens.loginHudMedium,false)
+    }
     private var wheelV=0f
     private var wheelH=0f
     fun startWork(session:DirectSession,connecting:String,percent:Int,firstFrame:()->Unit) {
+        setCertificateNotice(null)
         cancelMouse()
         resetBoundary()
         suppressMouseUntilRelease=false
@@ -159,6 +188,7 @@ internal class LoginPoseLayout(context: Context,private val localized:Context,
     }
 
     fun capturedMouse(event:MotionEvent):Boolean {
+        if(certificateNotice!=null)return true
         if(!captured) return false
         val action=event.actionMasked
         val movement=action==MotionEvent.ACTION_MOVE || action==MotionEvent.ACTION_HOVER_MOVE
@@ -362,6 +392,7 @@ internal class LoginPoseLayout(context: Context,private val localized:Context,
     }
 
     override fun dispatchDraw(canvas:Canvas) {
+        certificateNotice?.let{(title,detail)->drawCertificateNotice(canvas,title,detail);return}
         if(boundaryWarning()){
             canvas.drawColor(Color.BLACK)
             boundaryHud.drawWarning(canvas,width.toFloat(),height.toFloat(),remainingNs,localized)
@@ -399,6 +430,7 @@ internal class LoginPoseLayout(context: Context,private val localized:Context,
     }
 
     private inline fun mapped(event:MotionEvent,deliver:(MotionEvent)->Boolean):Boolean {
+        if(certificateNotice!=null)return true
         if(!valid || boundaryWarning()) return false
         val local=MotionEvent.obtain(event)
         return try {

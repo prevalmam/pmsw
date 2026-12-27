@@ -90,8 +90,8 @@
     <string name="preview_rdp_mock_notice">画面試作のため、接続は行っていません。</string>
     <string name="preview_mouse_capture">マウスをグラスに固定する</string>
     <string name="preview_mouse_release">マウスの固定を解除する</string>
-    <string name="preview_rdp_cert_body">PC側で別途確認した証明書のSHA-256指紋を入力しよう。接続先を安全に確認するために必要です。</string>
-    <string name="preview_rdp_cert_error">証明書が一致しないため、接続を中止しました。PC側で新しい指紋を確認してから、再度接続しよう。</string>
+    <string name="preview_rdp_cert_body">接続先のPCから証明書を受け取りました。Windows AppまたはPC側で別途確認した拇印と一致していることを確認しよう。</string>
+    <string name="preview_rdp_cert_error">証明書を検証できませんでした。接続を中止しました。PC側で証明書を確認しよう。</string>
     <string name="preview_rdp_cert_title">PCの証明書を確認しよう</string>
     <string name="preview_rdp_connect_error">接続できませんでした。PC名・ネットワーク・資格情報を確認しよう。</string>
     <string name="preview_rdp_connected">接続しました</string>
@@ -141,4 +141,14 @@
     <string name="preview_work_phone_countdown">暗くなるまで %1$.1f 秒</string>
     <string name="preview_licenses">オープンソースライセンス</string>
     <string name="preview_no_licenses">同梱されたライセンス文書が見つかりません。</string>
+    <string name="preview_rdp_cert_changed_title">PCの証明書が変わりました</string>
+    <string name="preview_rdp_cert_changed_body">保存した証明書と一致しません。PC側で新しい拇印を別途確認し、一致する場合だけ接続しよう。</string>
+    <string name="preview_rdp_cert_confirm">確認して接続</string>
+    <string name="preview_rdp_cert_fetching">PCの証明書を確認中…</string>
+    <string name="preview_rdp_cert_hud">スマホ側で証明書を確認しよう。</string>
+    <string name="preview_work_tap_sensitivity">タップ感度 %1$d / 7</string>
+    <string name="preview_work_tap_label">タップ感度</string>
+    <string name="preview_work_tap_low">鈍感</string>
+    <string name="preview_work_tap_default">標準</string>
+    <string name="preview_work_tap_high">敏感</string>
 </resources>

@@ -90,8 +90,8 @@
     <string name="preview_rdp_mock_notice">UI preview only. No connection was attempted.</string>
     <string name="preview_mouse_capture">Capture mouse for glasses</string>
     <string name="preview_mouse_release">Release mouse</string>
-    <string name="preview_rdp_cert_body">Enter the SHA-256 fingerprint verified on your PC. Do not use a fingerprint obtained only from an untrusted connection.</string>
-    <string name="preview_rdp_cert_error">Certificate fingerprint did not match. Connection blocked. Verify the new fingerprint on your PC, then Connect again to enter it.</string>
+    <string name="preview_rdp_cert_body">Compare these fingerprints with the certificate you verified in Windows App or directly on the PC. If they match, confirm the connection.</string>
+    <string name="preview_rdp_cert_error">Certificate validation failed. Connection blocked. Verify the certificate on the PC before trying again.</string>
     <string name="preview_rdp_cert_title">Verify the PC certificate</string>
     <string name="preview_rdp_connect_error">Connection failed. Check the address, network and credentials.</string>
     <string name="preview_rdp_connected">Connected</string>
@@ -141,4 +141,14 @@
     <string name="preview_work_phone_countdown">Dimming in %1$.1f s</string>
     <string name="preview_licenses">Open-source licenses</string>
     <string name="preview_no_licenses">No bundled license texts were found.</string>
+    <string name="preview_rdp_cert_changed_title">The PC certificate has changed</string>
+    <string name="preview_rdp_cert_changed_body">The saved certificate no longer matches. Do not connect until you independently verify the new fingerprints on the PC.</string>
+    <string name="preview_rdp_cert_confirm">Confirm and connect</string>
+    <string name="preview_rdp_cert_fetching">Reading the PC certificate…</string>
+    <string name="preview_rdp_cert_hud">Check the certificate on your phone.</string>
+    <string name="preview_work_tap_sensitivity">Tap sensitivity %1$d / 7</string>
+    <string name="preview_work_tap_label">Tap sensitivity</string>
+    <string name="preview_work_tap_low">Less sensitive</string>
+    <string name="preview_work_tap_default">Default</string>
+    <string name="preview_work_tap_high">More sensitive</string>
 </resources>

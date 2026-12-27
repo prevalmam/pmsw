@@ -54,7 +54,7 @@ internal fun rdpEndpoint(input:String):RdpEndpoint? {
     return RdpEndpoint(host,port)
 }
 
-/** Only an explicit, independent SHA-256 fingerprint, never TOFU or ignore-cert. */
+/** Parse a SHA-256 certificate pin; never ignore certificate validation. */
 internal fun rdpFingerprint(text: String): ByteArray? {
     val hex=text.replace(":","").replace(" ","")
     if(!hex.matches(Regex("[0-9a-fA-F]{64}")))return null
@@ -62,7 +62,7 @@ internal fun rdpFingerprint(text: String): ByteArray? {
 }
 
 
-// A rejected pin forces a fresh independently verified fingerprint, without
+// A rejected pin forces a fresh explicit certificate confirmation, without
 // deleting or silently replacing the previously trusted pin on failure.
 internal fun rdpSavedFingerprint(saved:List<String>, endpoint:RdpEndpoint,
                                  rejectedCanonical:String?):ByteArray? =

@@ -1051,6 +1051,43 @@ class StartPreviewActivity : Activity() {
                 sizeTicks.addView(tickLabel,LinearLayout.LayoutParams(0,-2,1f))
             }
             sizeGroup.addView(sizeTicks,LinearLayout.LayoutParams(-1,-2))
+            var workTapLevel=(guide?.tapSensitivity ?: tapLevel).coerceIn(1,PreviewTokens.sensitivityLevelCount)
+            val tapLabel=label(localized.getString(R.string.preview_work_tap_sensitivity,workTapLevel),
+                PreviewTokens.medium,bold=true)
+            sizeGroup.addView(tapLabel,LinearLayout.LayoutParams(-1,-2).apply{
+                topMargin=dp(PreviewTokens.space16)
+            })
+            val tapSlider=android.widget.SeekBar(this).apply {
+                max=PreviewTokens.sensitivityLevelCount-1
+                progress=workTapLevel-1
+                minimumHeight=dp(PreviewTokens.controlHeight)
+                progressTintList=ColorStateList.valueOf(PreviewTokens.ink)
+                progressBackgroundTintList=ColorStateList.valueOf(PreviewTokens.gray)
+                thumbTintList=ColorStateList.valueOf(PreviewTokens.ink)
+                contentDescription=tr(R.string.preview_work_tap_label)
+                setOnSeekBarChangeListener(object:android.widget.SeekBar.OnSeekBarChangeListener{
+                    override fun onStartTrackingTouch(seekBar:android.widget.SeekBar?){}
+                    override fun onStopTrackingTouch(seekBar:android.widget.SeekBar?){}
+                    override fun onProgressChanged(seekBar:android.widget.SeekBar?,value:Int,fromUser:Boolean){
+                        workTapLevel=(value+1).coerceIn(1, PreviewTokens.sensitivityLevelCount)
+                        tapLabel.text=localized.getString(R.string.preview_work_tap_sensitivity,workTapLevel)
+                        if(fromUser && remoteReady && !remoteStopping){
+                            tapLevel=workTapLevel
+                            guide?.setWorkTapSensitivity(workTapLevel)
+                            settings().edit().putInt("wizard_tap_level_7",workTapLevel).apply()
+                        }
+                    }
+                })
+            }
+            sizeGroup.addView(tapSlider,LinearLayout.LayoutParams(-1,-2))
+            val tapTicks=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
+            for((i,value) in listOf(R.string.preview_work_tap_low,R.string.preview_work_tap_default,R.string.preview_work_tap_high).withIndex()) {
+                val tickLabel=label(tr(value),PreviewTokens.small,PreviewTokens.gray).apply{
+                    gravity=when(i){0->Gravity.START;1->Gravity.CENTER;else->Gravity.END}
+                }
+                tapTicks.addView(tickLabel,LinearLayout.LayoutParams(0,-2,1f))
+            }
+            sizeGroup.addView(tapTicks,LinearLayout.LayoutParams(-1,-2))
             addConnectionAction(sizeGroup)
             addConnectionAction(disconnect)
             restoreRemoteCapture={
@@ -1157,7 +1194,7 @@ class StartPreviewActivity : Activity() {
                 }
                 DirectRdp.prepare()
                 Thread {
-                    val rc=try{DirectRdp.connect(endpoint.host,endpoint.port,user,domain,secret,pin)}catch(_:Exception){-11}
+                    val rc=try{DirectRdp.connect(endpoint.host,endpoint.port,user,domain,secret,pin,ByteArray(52))}catch(_:Exception){-11}
                     finally{secret.fill(0)}
                     handler.post {
                         if(!remoteReady && autofill.isEnabled) autofill.cancel()
@@ -1190,6 +1227,108 @@ class StartPreviewActivity : Activity() {
                     }
                 }.apply{name="PMSW-RDP";start()}
             }
+            var certificateHud:Pair<String,String>?=null
+            fun setCertificateHud(title:String?,detail:String="") {
+                certificateHud=title?.let{it to detail}
+                loginPoseLayout?.setCertificateNotice(title,detail)
+            }
+            fun showCertificate(endpoint:RdpEndpoint,user:String,domain:String,observed:ByteArray,changed:Boolean) {
+                if(isDestroyed || stage!=4 || pageId!=pageGeneration || !activityResumed || !glassesPresent()) {
+                    setCertificateHud(null);return
+                }
+                setCertificateHud(tr(if(changed)R.string.preview_rdp_cert_changed_title else R.string.preview_rdp_cert_title),
+                    tr(R.string.preview_rdp_cert_hud))
+                if(loginMouseCaptured)scroll.releasePointerCapture()
+                val imm=getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                imm.hideSoftInputFromWindow(scroll.windowToken,0)
+                val pin=observed.copyOfRange(0,32)
+                val dialog=android.app.Dialog(this)
+                dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+                val content=LinearLayout(this).apply {
+                    orientation=LinearLayout.VERTICAL
+                    setPadding(dp(PreviewTokens.space16),dp(PreviewTokens.space16),dp(PreviewTokens.space16),dp(PreviewTokens.space16))
+                    background=GradientDrawable().apply {
+                        setColor(PreviewTokens.white)
+                        cornerRadius=dp(PreviewTokens.radius).toFloat()
+                    }
+                }
+                fun append(v:View,space:Int=PreviewTokens.space8) {
+                    content.addView(v,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(space)})
+                }
+                append(label(tr(if(changed)R.string.preview_rdp_cert_changed_title else R.string.preview_rdp_cert_title),
+                    PreviewTokens.large,if(changed)PreviewTokens.red else PreviewTokens.ink,true),0)
+                append(label(tr(if(changed)R.string.preview_rdp_cert_changed_body else R.string.preview_rdp_cert_body),PreviewTokens.medium))
+                append(label(endpoint.canonical,PreviewTokens.small,PreviewTokens.gray).apply{
+                    typeface=Typeface.create(PreviewTokens.monoTypeface,Typeface.NORMAL)
+                })
+                fun fingerprint(name:String,bytes:ByteArray) {
+                    append(label(name,PreviewTokens.medium,bold=true),PreviewTokens.space16)
+                    append(label(bytes.joinToString(""){"%02X".format(it.toInt() and 255)}.chunked(16).joinToString("\n"),
+                        PreviewTokens.medium).apply{
+                        typeface=Typeface.create(PreviewTokens.monoTypeface,Typeface.NORMAL)
+                        setTextIsSelectable(true)
+                        importantForAutofill=View.IMPORTANT_FOR_AUTOFILL_NO
+                    },PreviewTokens.space4)
+                }
+                fingerprint("SHA-256",pin)
+                fingerprint("SHA-1",observed.copyOfRange(32,52))
+                val actions=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL}
+                val cancel=button(tr(android.R.string.cancel),false){dialog.dismiss()}
+                val accept=button(tr(R.string.preview_rdp_cert_confirm),true){
+                    if(activityResumed && glassesPresent() && stage==4 && pageId==pageGeneration) {
+                        cancelPendingLogin=null
+                        setCertificateHud(null)
+                        dialog.dismiss()
+                        startRdp(endpoint,user,domain,pin)
+                    } else dialog.dismiss()
+                }
+                accept.filterTouchesWhenObscured=true
+                actions.addView(cancel,LinearLayout.LayoutParams(0,-2,1f).apply{marginEnd=dp(PreviewTokens.space4)})
+                actions.addView(accept,LinearLayout.LayoutParams(0,-2,1f).apply{marginStart=dp(PreviewTokens.space4)})
+                append(actions,PreviewTokens.space16)
+                val safeScroll=android.widget.ScrollView(this).apply{addView(content)}
+                dialog.setContentView(safeScroll)
+                dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+                val cancelDialog:()->Unit={dialog.dismiss()}
+                cancelPendingLogin=cancelDialog
+                dialog.setOnDismissListener{if(cancelPendingLogin===cancelDialog){cancelPendingLogin=null;setCertificateHud(null)}}
+                dialog.show()
+                dialog.window?.setLayout((resources.displayMetrics.widthPixels-dp(PreviewTokens.space32)).coerceAtMost(dp(PreviewTokens.maxContent)), -2)
+            }
+            fun probeCertificate(endpoint:RdpEndpoint,user:String,domain:String,changed:Boolean) {
+                if(remoteRunning || cancelPendingLogin!=null)return
+                if(!DirectRdp.available || !DirectRdp.initialize(filesDir.absolutePath)) {
+                    remoteStatus.text=tr(R.string.preview_rdp_init_error);remoteStatus.visibility=View.VISIBLE;return
+                }
+                if(loginMouseCaptured)scroll.releasePointerCapture()
+                fields.forEach{it.isEnabled=false}
+                remoteRunning=true;remoteReady=false;remoteStopping=false
+                remoteStatus.text=tr(R.string.preview_rdp_cert_fetching);remoteStatus.visibility=View.VISIBLE
+                setCertificateHud(tr(R.string.preview_rdp_cert_fetching))
+                showConnectingControls()
+                DirectRdp.prepare()
+                val observed=ByteArray(52)
+                Thread {
+                    // Probe never uses the entered username or password. Native
+                    // code rejects TLS after reading the certificate.
+                    val rc=try{DirectRdp.connect(endpoint.host,endpoint.port,"","",ByteArray(0),ByteArray(0),observed)}catch(_:Exception){-11}
+                    handler.post {
+                        val cancelled=remoteStopping
+                        remoteRunning=false;remoteReady=false;remoteStopping=false
+                        if(!isDestroyed && stage==4 && pageId==pageGeneration) {
+                            fields.forEach{it.isEnabled=true}
+                            formViews.forEach{it.visibility=View.VISIBLE}
+                            disconnect.visibility=View.GONE
+                            recenter.visibility=View.VISIBLE;resetWizard.visibility=View.VISIBLE
+                            remoteStatus.visibility=if(cancelled || rc==-15) View.GONE else View.VISIBLE
+                            remoteStatus.text=tr(if(rc==-12)R.string.preview_rdp_cert_error else R.string.preview_rdp_connect_error)
+                            if(!cancelled && rc==-15) showCertificate(endpoint,user,domain,observed,changed)
+                            else setCertificateHud(null)
+                        }
+                    }
+                }.apply{name="PMSW-Certificate";start()}
+            }
             beginConnection=connectAction@{
                 if(remoteRunning || cancelPendingLogin!=null)return@connectAction
                 val endpoint=rdpEndpoint(fields[0].text.toString())
@@ -1209,28 +1348,8 @@ class StartPreviewActivity : Activity() {
                 val saved=readPin()
                 val digest=rdpSavedFingerprint(saved,endpoint,rejectedEndpoint)
                 if(digest!=null) startRdp(endpoint,user,domain,digest)
-                else {
-                    if(loginMouseCaptured)scroll.releasePointerCapture()
-                    val pinInput=android.widget.EditText(this).apply {
-                        hint="SHA-256";isSingleLine=true;isSaveEnabled=false
-                        inputType=android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                        imeOptions=android.view.inputmethod.EditorInfo.IME_FLAG_FORCE_ASCII
-                        importantForAutofill=View.IMPORTANT_FOR_AUTOFILL_NO
-                    }
-                    val dialog=android.app.AlertDialog.Builder(this).setTitle(tr(R.string.preview_rdp_cert_title))
-                        .setMessage(tr(R.string.preview_rdp_cert_body)).setView(pinInput)
-                        .setNegativeButton(android.R.string.cancel,null)
-                        .setPositiveButton(tr(R.string.preview_rdp_connect),null).create()
-                    dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                    dialog.setOnShowListener{
-                        dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                            val p=rdpFingerprint(pinInput.text.toString())
-                            if(p==null)pinInput.error="SHA-256"
-                            else{dialog.dismiss();startRdp(endpoint,user,domain,p)}
-                        }
-                    }
-                    dialog.show()
-                }
+                else probeCertificate(endpoint,user,domain,
+                    saved.size==2 && rdpEndpoint(saved[0])?.canonical==endpoint.canonical)
             }
             body.isFocusableInTouchMode=true
             body.requestFocus()
@@ -1363,6 +1482,7 @@ class StartPreviewActivity : Activity() {
                     loginPoseLayout=poseLayout
                     poseLayout.setMouseCapture(loginMouseCaptured)
                     poseLayout.addView(container,FrameLayout.LayoutParams(-1,-1))
+                    certificateHud?.let{(title,detail)->poseLayout.setCertificateNotice(title,detail)}
                     p.setContentView(poseLayout)
                     val poseGuide=guide
                     poseGuide?.loginPoseListener={ r ->
